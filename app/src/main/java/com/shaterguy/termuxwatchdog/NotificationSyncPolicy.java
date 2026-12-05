@@ -43,30 +43,27 @@ final class NotificationSyncPolicy {
             return unchanged?3:2;
         }
     }
-    enum Visit { UPLOADED, SAME, HELD }
+    enum Visit { UPLOADED, SAME, UNCHANGED, HELD }
     interface Visitor<T> { Visit visit(Entry<T> entry)throws Exception; }
     interface TimeBudget { boolean hasTime(); }
     static final class Count {
-        int uploaded,checked,held;
+        int uploaded,checked,unchanged,held;
         boolean retry,remaining;
     }
     static <T> void pass(List<Entry<T>> entries,String today,String yesterday,boolean full,
                          NotificationSyncLogic.Gate gate,TimeBudget budget,Visitor<T> visitor,Count count)throws Exception {
-        entries.sort(Comparator.<Entry<T>>comparingInt(x->x.priority(today,yesterday))
-                .thenComparingLong(x->x.priority(today,yesterday)<2?0:x.lastConsidered)
-                .thenComparing(Comparator.comparingLong((Entry<T> x)->x.modified).reversed())
-                .thenComparing(x->x.day,Comparator.reverseOrder()));
-        int audits=0;
-        int auditLimit=full?6:3;
+        // Every file must be read. Rotate the files that did not get a turn before the time budget.
+        entries.sort(Comparator.<Entry<T>>comparingLong(x->x.lastConsidered)
+                .thenComparing(x->x.day,Comparator.reverseOrder())
+                .thenComparing(Comparator.comparingLong((Entry<T> x)->x.modified).reversed()));
         for(Entry<T> e:entries){
             gate.check();
-            if(e.unchanged&&audits>=auditLimit)continue;
-            if(!budget.hasTime()){count.remaining=!e.unchanged;break;}
-            if(e.unchanged)audits++;
+            if(!budget.hasTime()){count.remaining=true;break;}
             try{
                 switch(visitor.visit(e)){
                     case UPLOADED: count.uploaded++;count.checked++;break;
                     case SAME: count.checked++;break;
+                    case UNCHANGED: count.unchanged++;break;
                     case HELD: count.held++;break;
                 }
             }catch(IOException e1){

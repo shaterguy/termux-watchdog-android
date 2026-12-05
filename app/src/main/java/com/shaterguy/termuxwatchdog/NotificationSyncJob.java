@@ -229,6 +229,7 @@ public final class NotificationSyncJob extends JobService {
     private static boolean process(Context c,NotificationSources s,Ticket t){
         NotificationSyncLogic.Gate gate=()->{if(!t.current(s)||Thread.currentThread().isInterrupted())throw new InterruptedException();};
         NotificationSyncPolicy.Count count=new NotificationSyncPolicy.Count();
+        NotificationSyncReasons why=new NotificationSyncReasons();
         long deadline=SystemClock.elapsedRealtime()+BUDGET_MS;
         try{
             gate.check();
@@ -237,44 +238,58 @@ public final class NotificationSyncJob extends JobService {
             if(n==null)throw new StopPass(true,"Android가 인터넷 연결을 확인하지 못했습니다. 연결 후 다시 시도합니다.");
             String folder=s.dest();
             NotificationDrive drive=new NotificationDrive(c,gate,n);
-            drive.checkFolder(folder);
             List<NotificationSyncPolicy.Entry<NotificationSources.Item>> entries=new ArrayList<>();
             for(NotificationSources.Item i:s.items()){
                 gate.check();
-                entries.add(new NotificationSyncPolicy.Entry<>(i,NotificationSyncLogic.day(i.name),s.unchanged(i),s.auditAge(i),i.time));
+                entries.add(new NotificationSyncPolicy.Entry<>(i,NotificationSyncLogic.day(i.name),false,s.auditAge(i),i.time));
             }
             count.held=s.duplicateCount;
+            for(String name:s.duplicateNames)why.add(name,NotificationSyncReasons.Code.DUPLICATE);
             LocalDate today=LocalDate.now();DateTimeFormatter day=DateTimeFormatter.ofPattern("uu-MM-dd",Locale.ROOT);
             NotificationSyncPolicy.pass(entries,today.format(day),today.minusDays(1).format(day),t.full,gate,
                     ()->SystemClock.elapsedRealtime()<deadline,e->{
                 NotificationSources.Item i=e.item;
                 try{
+                    gate.check();s.audited(i);
                     byte[] bytes=s.snapshot(i);
+                    String sha=NotificationSyncLogic.hash(bytes,"SHA-256");
+                    if(s.localUnchanged(i,folder,sha))return NotificationSyncPolicy.Visit.UNCHANGED;
                     drive.checkFolder(folder);
-                    NotificationSyncLogic.Report report=NotificationSyncLogic.syncReport(drive,s,gate,folder,i.name,bytes,i.time);
-                    gate.check();s.mark(i);
+                    NotificationSyncLogic.Report report=NotificationSyncLogic.syncCopy(drive,s.fileLedger(i),gate,new NotificationSyncLogic.SourceCheck(){
+                        public void check()throws Exception{s.reconfirm(i,bytes,gate);}
+                        public void stamp()throws Exception{s.checkStamp(i);}
+                    },folder,i.name,bytes);
                     return report.uploaded?NotificationSyncPolicy.Visit.UPLOADED:NotificationSyncPolicy.Visit.SAME;
                 }catch(NotificationSyncLogic.Hold ex){
+                    why.add(i.name,NotificationSyncReasons.hold(ex.getMessage()));
                     return NotificationSyncPolicy.Visit.HELD;
+                }catch(NotificationSources.Busy ex){
+                    why.add(i.name,NotificationSyncReasons.Code.BUSY);
+                    throw ex;
                 }catch(NotificationDrive.AuthNeeded ex){
+                    why.add(i.name,NotificationSyncReasons.Code.AUTH);
                     throw new StopPass(false,"Google 인증이 필요합니다. 연결 화면에서 확인해 주세요.");
                 }catch(NotificationDrive.Fault ex){
+                    why.add(i.name,NotificationSyncReasons.http(ex.status));
                     if(ex.status==403||ex.status==404||ex.status==412)return NotificationSyncPolicy.Visit.HELD;
                     if(ex.status==429)throw driveError(ex);
                     throw ex;
-                }finally{if(t.current(s))s.audited(i);}
+                }catch(IOException ex){
+                    why.add(i.name,NotificationSyncReasons.Code.IO);
+                    throw ex;
+                }
             },count);
-            String result="업로드 "+count.uploaded+"개 · 일치 확인 "+(count.checked-count.uploaded)+"개";
+            String result="업로드 "+count.uploaded+"개 · Drive 일치 "+(count.checked-count.uploaded)+"개 · 원본 변경 없음 "+count.unchanged+"개";
             if(count.held>0)result+=" · 보존 "+count.held+"개";
             if(count.retry||count.remaining)result+=" · 남은 파일 다시 확인";
-            return finish(s,t,count.retry||count.remaining,result,!count.retry&&!count.remaining);
+            return finish(s,t,count.retry||count.remaining,result+why.screen(),!count.retry&&!count.remaining);
         }catch(InterruptedException e){return false;}
-        catch(StopPass e){return finish(s,t,e.retry,e.getMessage(),false,count);}
-        catch(NotificationDrive.AuthNeeded e){return finish(s,t,false,"Google 인증이 필요합니다. 연결 화면에서 확인해 주세요.",false,count);}
-        catch(NotificationDrive.Fault e){StopPass failure=driveError(e);return finish(s,t,failure.retry,failure.getMessage(),false,count);}
-        catch(NotificationSyncLogic.Hold e){return finish(s,t,false,"Drive 폴더가 비공개 동기화 조건을 충족하지 않습니다.",false,count);}
-        catch(SecurityException e){return finish(s,t,false,"원본 폴더 읽기 권한을 확인해 주세요.",false,count);}
-        catch(Exception e){return finish(s,t,true,"원본 또는 Drive 응답을 확인하지 못했습니다. 다시 시도합니다.",false,count);}
+        catch(StopPass e){return finish(s,t,e.retry,e.getMessage()+why.screen(),false,count);}
+        catch(NotificationDrive.AuthNeeded e){return finish(s,t,false,"Google 인증이 필요합니다. 연결 화면에서 확인해 주세요."+why.screen(),false,count);}
+        catch(NotificationDrive.Fault e){StopPass failure=driveError(e);return finish(s,t,failure.retry,failure.getMessage()+why.screen(),false,count);}
+        catch(NotificationSyncLogic.Hold e){return finish(s,t,false,"Drive 폴더가 비공개 동기화 조건을 충족하지 않습니다."+why.screen(),false,count);}
+        catch(SecurityException e){return finish(s,t,false,"원본 폴더 읽기 권한을 확인해 주세요."+why.screen(),false,count);}
+        catch(Exception e){return finish(s,t,true,"원본 또는 Drive 응답을 확인하지 못했습니다. 다시 시도합니다."+why.screen(),false,count);}
     }
     private static boolean finish(NotificationSources s,Ticket t,boolean retry,String message,boolean completed,NotificationSyncPolicy.Count count){
         return finish(s,t,retry,(count.checked>0?"업로드 "+count.uploaded+"개 · ":"")+message,completed);

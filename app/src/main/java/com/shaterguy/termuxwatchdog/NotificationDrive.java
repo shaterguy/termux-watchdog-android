@@ -12,7 +12,7 @@ import javax.net.ssl.HttpsURLConnection;
 
 final class NotificationDrive implements NotificationSyncLogic.Port {
     private static final String API="https://www.googleapis.com/drive/v3/", UP="https://www.googleapis.com/upload/drive/v3/";
-    private static final String F="id,name,mimeType,parents,ownedByMe,shared,trashed,size,md5Checksum,version,modifiedTime,capabilities(canEdit,canAddChildren)";
+    private static final String F="id,name,mimeType,parents,ownedByMe,shared,trashed,size,md5Checksum,sha256Checksum,version,modifiedTime,capabilities(canEdit,canAddChildren)";
     private final Context app; private final NotificationSyncLogic.Gate gate; private final Network network; private String token;
     NotificationDrive(Context ctx,NotificationSyncLogic.Gate gate){this(ctx,gate,null);}
     NotificationDrive(Context ctx,NotificationSyncLogic.Gate gate,Network network){app=ctx.getApplicationContext();this.gate=gate;this.network=network;}
@@ -27,8 +27,11 @@ final class NotificationDrive implements NotificationSyncLogic.Port {
     static boolean legalId(String s){return s!=null&&s.matches("[A-Za-z0-9_-]{10,180}");}
     private static String id(String s)throws NotificationSyncLogic.Hold {if(!legalId(s))throw new NotificationSyncLogic.Hold("ID");return s;}
     private Reply request(String method,String url,byte[] b,String type,String match,int max)throws Exception {
+        return request(method,url,b,type,match,max,true);
+    }
+    private Reply request(String method,String url,byte[] b,String type,String match,int max,boolean retryRejected)throws Exception {
         gate.check();if(token==null)token=access(null);
-        try{return NotificationSyncLogic.retry401(rejected->{
+        NotificationSyncLogic.Attempt<Reply> attempt=rejected->{
             gate.check();if(rejected)token=access(token);
             gate.check();URL u=new URL(url);HttpsURLConnection c=(HttpsURLConnection)(network==null?u.openConnection():network.openConnection(u));
             try{
@@ -41,7 +44,16 @@ final class NotificationDrive implements NotificationSyncLogic.Port {
                 if(code<200||code>=300){if(code==403){try(InputStream err=c.getErrorStream()){String reason=new String(readBound(err,65536),StandardCharsets.UTF_8);if(reason.contains("rateLimitExceeded")||reason.contains("userRateLimitExceeded")||reason.contains("Rate Limit Exceeded"))throw new Fault(429);}catch(Fault ex){throw ex;}catch(IOException ignore){}}throw new Fault(code);}
                 try(InputStream in=c.getInputStream()){return new Reply(readBound(in,max),c.getHeaderField("ETag"));}
             }finally{c.disconnect();}
-        });}catch(Fault ex){if(ex.status==401)throw new AuthNeeded();throw ex;}
+        };
+        try{return retryRejected?NotificationSyncLogic.retry401(attempt):attempt.run(false);}
+        catch(Fault ex){
+            if(ex.status==401){
+                if(retryRejected)throw new AuthNeeded();
+                // Refresh the credential for a later pass without repeating the media request.
+                gate.check();token=access(token);
+            }
+            throw ex;
+        }
     }
     static byte[] readBound(InputStream in,int max)throws IOException{
         if(in==null)throw new IOException("missing-stream");ByteArrayOutputStream o=new ByteArrayOutputStream();byte[] buf=new byte[16384];
@@ -64,8 +76,7 @@ final class NotificationDrive implements NotificationSyncLogic.Port {
             try{JSONObject v2=request("GET","https://www.googleapis.com/drive/v2/files/"+id(i)+"?fields=id,etag,title,md5Checksum,fileSize",null,null,null,16384).json();
             if(i.equals(v2.optString("id"))&&x.optString("name").equals(v2.optString("title"))&&x.optString("md5Checksum").equals(v2.optString("md5Checksum"))&&x.optLong("size",-1)==v2.optLong("fileSize",-2)&&!v2.optString("etag").isEmpty())tag="v2:"+v2.getString("etag");}catch(Fault ex){if(ex.status!=400&&ex.status!=403&&ex.status!=404)throw ex;}
         }
-        return new NotificationSyncLogic.Remote(i,x.optString("name"),x.optString("md5Checksum"),tag,p,x.optLong("size",-1),when,ok,x.optString("version"));}
-    public byte[] read(String i)throws Exception{return request("GET",API+"files/"+id(i)+"?alt=media",null,null,null,NotificationSyncLogic.LIMIT).bytes;}
+        return new NotificationSyncLogic.Remote(i,x.optString("name"),x.optString("md5Checksum"),tag,p,x.optLong("size",-1),when,ok,x.optString("version"),x.optString("sha256Checksum"));}
     public String reserve()throws Exception{return id(request("GET",API+"files/generateIds?count=1&space=drive&type=files",null,null,null,8192).json().getJSONArray("ids").getString(0));}
     public void create(String i,String p,String n,byte[] bytes)throws Exception {createWithResult(i,p,n,bytes);}
     @Override public boolean createWithResult(String i,String p,String n,byte[] bytes)throws Exception {
@@ -75,6 +86,11 @@ final class NotificationDrive implements NotificationSyncLogic.Port {
         try{request("POST",UP+"files?uploadType=multipart&fields=id",out.toByteArray(),"multipart/related; boundary="+b,null,16384);return true;}catch(Fault ex){if(ex.status!=409)throw ex;return false;} // same reserved ID may have already reached Drive; caller verifies its content.
     }
     public void update(String i,String etag,byte[] bytes)throws Exception{
-        if(etag!=null&&etag.startsWith("v2:")){request("PUT","https://www.googleapis.com/upload/drive/v2/files/"+id(i)+"?uploadType=media&fields=id",bytes,"text/plain",etag.substring(3),16384);return;}
-        request("PATCH",UP+"files/"+id(i)+"?uploadType=media&fields=id",bytes,"text/plain",etag,16384);}
+        NotificationSyncLogic.Conditional check=NotificationSyncLogic.strongCondition(etag);
+        if(etag!=null&&check==null)throw new NotificationSyncLogic.Hold("conditional");
+        if(check!=null&&check.v2)request("PUT","https://www.googleapis.com/upload/drive/v2/files/"+id(i)+"?uploadType=media&fields=id",
+                bytes,"text/plain",check.header,16384,false);
+        else request("PATCH",UP+"files/"+id(i)+"?uploadType=media&fields=id",
+                bytes,"text/plain",check==null?null:check.header,16384,false);
+    }
 }

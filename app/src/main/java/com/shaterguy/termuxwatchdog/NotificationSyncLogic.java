@@ -26,19 +26,47 @@ final class NotificationSyncLogic {
     static String hash(byte[] b,String algo){
         try{byte[] h=MessageDigest.getInstance(algo).digest(b);StringBuilder s=new StringBuilder();for(byte x:h){s.append(Character.forDigit((x>>4)&15,16)).append(Character.forDigit(x&15,16));}return s.toString();}catch(Exception ex){throw new IllegalStateException(ex);}
     }
+    static final class Conditional {
+        final boolean v2;final String header;
+        Conditional(boolean v2,String header){this.v2=v2;this.header=header;}
+    }
+    static Conditional strongCondition(String tag){
+        if(tag==null)return null;
+        boolean v2=tag.startsWith("v2:");
+        String opaque=v2?tag.substring(3):tag;
+        int n=opaque.length();
+        if(n<3||opaque.charAt(0)!='"'||opaque.charAt(n-1)!='"'||opaque.equals("\"*\""))return null;
+        for(int i=1;i<n-1;i++){
+            char c=opaque.charAt(i);
+            if(!(c==0x21||(c>=0x23&&c<=0x7e)||(c>=0x80&&c<=0xff)))return null;
+        }
+        return new Conditional(v2,opaque);
+    }
     static final class Remote{
-        final String id,name,md5,etag,parent,version; final long size,modified; final boolean safe;
-        Remote(String i,String n,String h,String e,String p,long s,long m,boolean ok,String v){version=v;id=i;name=n;md5=h;etag=e;parent=p;size=s;modified=m;safe=ok;}
+        final String id,name,md5,sha256,etag,parent,version; final long size,modified; final boolean safe;
+        Remote(String i,String n,String h,String e,String p,long s,long m,boolean ok,String v){this(i,n,h,e,p,s,m,ok,v,"");}
+        Remote(String i,String n,String h,String e,String p,long s,long m,boolean ok,String v,String sha){
+            version=v;id=i;name=n;md5=h;sha256=sha;etag=e;parent=p;size=s;modified=m;safe=ok;
+        }
     }
     interface Port {
-        List<String> find(String parent,String name)throws Exception; Remote meta(String id)throws Exception; byte[] read(String id)throws Exception;
+        List<String> find(String parent,String name)throws Exception; Remote meta(String id)throws Exception;
         String reserve()throws Exception; void create(String id,String p,String n,byte[] bytes)throws Exception;
         default boolean createWithResult(String id,String p,String n,byte[] bytes)throws Exception {
             create(id,p,n,bytes);return true;
         }
         void update(String id,String etag,byte[] bytes)throws Exception;
     }
-    interface Ledger {String last(String p,String name);String pending(String parent,String name);void hold(String parent,String name,String id)throws Exception;void verified(String p,String n,String id,String hash)throws Exception;}
+    interface Ledger {
+        String last(String p,String name);String pending(String parent,String name);void hold(String parent,String name,String id)throws Exception;
+        void verified(String p,String n,String id,String hash)throws Exception;
+        default void verifiedWithSha(String p,String n,String id,String md5,String sha)throws Exception{verified(p,n,id,md5);}
+    }
+    static boolean localUnchanged(String proof,String recorded,String sha){
+        if(proof==null||recorded==null||sha==null||!sha.matches("[0-9a-f]{64}"))return false;
+        int pos=recorded.indexOf(':');
+        return pos>0&&proof.equals(recorded.substring(0,pos)+":"+sha);
+    }
     interface Gate {void check()throws Exception;}
     static final class Hold extends IOException {Hold(String s){super(s);}}
     static boolean valid(Remote r,String p,String n){return r!=null&&r.safe&&p.equals(r.parent)&&n.equals(r.name);}
@@ -49,32 +77,80 @@ final class NotificationSyncLogic {
     static String sync(Port d,Ledger ledger,Gate gate,String p,String n,byte[] b,long localTime)throws Exception {
         return syncReport(d,ledger,gate,p,n,b,localTime).id;
     }
+    interface SourceCheck {void check()throws Exception;default void stamp()throws Exception{}}
     static Report syncReport(Port d,Ledger ledger,Gate gate,String p,String n,byte[] b,long localTime)throws Exception {
-        boolean uploaded=false;
-        if(!eligible(n)||b.length==0||b.length>LIMIT)throw new Hold("source");
-        gate.check();String md=hash(b,"MD5");List<String> ids=d.find(p,n);String id;String last=ledger.last(p,n);
-        if(ids.isEmpty()){
-            if(!last.isEmpty())throw new Hold("removed");
-            id=ledger.pending(p,n);
-            if(id.isEmpty()){id=d.reserve();ledger.hold(p,n,id);}
-            // Keep reserved ID across timeouts. A retry cannot create a second object.
-            gate.check();uploaded=d.createWithResult(id,p,n,b);
-        }else{
-            if(ids.size()!=1)throw new Hold("duplicate");id=ids.get(0);Remote old=d.meta(id);
-            if(!valid(old,p,n)||(!last.isEmpty()&&!last.startsWith(id+":")))throw new Hold("unsafe");
-            if(old.size!=b.length||!md.equals(old.md5)){
-                if((!last.isEmpty()&&!last.equals(id+":"+old.md5))||old.size<0||old.size>=b.length||old.modified<=0||localTime<=0||old.modified>localTime||((old.etag==null||old.etag.isEmpty())&&(old.version==null||old.version.isEmpty())))throw new Hold("remote");
-                byte[] before=d.read(id);
-                if(before.length!=old.size||!hash(before,"MD5").equals(old.md5))throw new Hold("changed");
-                for(int i=0;i<before.length;i++)if(before[i]!=b[i])throw new Hold("remote");
-                Remote now=d.meta(id);if(!valid(now,p,n)||!Objects.equals(old.etag,now.etag)||!Objects.equals(old.version,now.version)||old.size!=now.size||old.modified!=now.modified||!old.md5.equals(now.md5))throw new Hold("changed");
-                gate.check();d.update(id,old.etag,b);uploaded=true;
+        return syncCopy(d,ledger,gate,()->{},p,n,b);
+    }
+    private static boolean sameRevision(Remote a,Remote b){
+        return Objects.equals(a.etag,b.etag)&&Objects.equals(a.version,b.version);
+    }
+    private static boolean sameId(Remote r,String p,String n,String id){return valid(r,p,n)&&id.equals(r.id);}
+    private static boolean checksumMatches(Remote file,int size,String md5,String sha){
+        if(file.size!=size)return false;
+        if(file.sha256!=null&&!file.sha256.isEmpty())return sha.equals(file.sha256);
+        return md5.equals(file.md5);
+    }
+    private static Remote confirm(Port d,Gate gate,String p,String n,String id,int size,String md,String sha)throws Exception{
+        gate.check();List<String> found=d.find(p,n);
+        if(found.size()!=1||!id.equals(found.get(0)))throw new IOException("unconfirmed");
+        Remote first=d.meta(id);
+        if(!sameId(first,p,n,id)||!checksumMatches(first,size,md,sha))throw new IOException("unconfirmed");
+        gate.check();Remote end=d.meta(id);
+        if(!sameId(end,p,n,id)||!sameRevision(first,end)||!checksumMatches(end,size,md,sha))throw new IOException("unconfirmed");
+        return end;
+    }
+    static Report syncCopy(Port d,Ledger ledger,Gate gate,SourceCheck stable,String p,String n,byte[] b)throws Exception {
+        if(!eligible(n)||b==null||b.length>LIMIT)throw new Hold("source");
+        String md=hash(b,"MD5"),sha=hash(b,"SHA-256"),last=ledger.last(p,n),rejectedTag=null;
+        String selected=null;
+        for(int attempt=0;attempt<2;attempt++){
+            gate.check();List<String> ids=d.find(p,n);
+            if(ids.size()>1)throw new Hold("duplicate");
+            if(ids.isEmpty()){
+                if(!last.isEmpty()||selected!=null)throw new Hold("removed");
+                String id=ledger.pending(p,n);
+                if(id.isEmpty()){id=d.reserve();ledger.hold(p,n,id);}
+                stable.check();gate.check();
+                // A reserved ID is reused after a lost response; the source is never deleted.
+                if(!d.find(p,n).isEmpty()){if(attempt==0)continue;throw new Hold("changed");}
+                stable.check();gate.check();boolean written=d.createWithResult(id,p,n,b);
+                confirm(d,gate,p,n,id,b.length,md,sha);
+                stable.check();gate.check();ledger.verifiedWithSha(p,n,id,md,sha);
+                return new Report(id,written);
             }
+            String id=ids.get(0);
+            if(selected!=null&&!selected.equals(id))throw new Hold("unsafe");
+            selected=id;
+            Remote old=d.meta(id);
+            if(!sameId(old,p,n,id)||(!last.isEmpty()&&!last.startsWith(id+":")))throw new Hold("unsafe");
+            // This can be a first check, a previous uncertain write, or a copy already at this revision.
+            // A non-matching checksum never blocks replacing the existing private file.
+            if(checksumMatches(old,b.length,md,sha)){
+                confirm(d,gate,p,n,id,b.length,md,sha);
+                stable.check();gate.check();ledger.verifiedWithSha(p,n,id,md,sha);
+                return new Report(id,false);
+            }
+            Conditional validator=strongCondition(old.etag);
+            if(rejectedTag!=null&&(validator==null||rejectedTag.equals(old.etag)))throw new HttpFault(412);
+            if(validator==null&&(old.version==null||!old.version.matches("[0-9]+")))throw new Hold("conditional");
+            stable.check();gate.check();
+            List<String> again=d.find(p,n);
+            if(again.size()>1)throw new Hold("duplicate");
+            if(again.size()!=1||!id.equals(again.get(0)))throw new Hold("changed");
+            Remote before=d.meta(id);
+            if(!sameId(before,p,n,id))throw new Hold("unsafe");
+            if(!sameRevision(old,before)){if(attempt==0)continue;throw new Hold("changed");}
+            stable.stamp();gate.check();
+            try{d.update(id,validator==null?null:old.etag,b);}
+            catch(HttpFault fail){
+                if(fail.status!=412||attempt!=0||validator==null)throw fail;
+                rejectedTag=old.etag;
+                continue;
+            }
+            confirm(d,gate,p,n,id,b.length,md,sha);
+            stable.check();gate.check();ledger.verifiedWithSha(p,n,id,md,sha);
+            return new Report(id,true);
         }
-        gate.check();List<String> after=d.find(p,n);
-        if(after.size()!=1||!id.equals(after.get(0)))throw new IOException("unconfirmed");
-        Remote end=d.meta(id);
-        if(!valid(end,p,n)||end.size!=b.length||!md.equals(end.md5))throw new IOException("unconfirmed");
-        gate.check();ledger.verified(p,n,id,md);return new Report(id,uploaded);
+        throw new Hold("changed");
     }
 }

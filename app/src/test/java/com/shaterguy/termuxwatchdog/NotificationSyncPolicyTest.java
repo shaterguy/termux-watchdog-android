@@ -63,7 +63,7 @@ public class NotificationSyncPolicyTest {
             if(e.item.equals("old-retry"))throw new IOException("file");
             return e.unchanged?NotificationSyncPolicy.Visit.SAME:NotificationSyncPolicy.Visit.UPLOADED;
         },count);
-        assertEquals(List.of("today","yesterday","old-retry","old-ok","audit"),order);
+        assertEquals(List.of("today","audit","yesterday","old-retry","old-ok"),order);
         assertEquals(3,count.uploaded);assertEquals(4,count.checked);assertTrue(count.retry);
     }
     @Test public void writingCurrentFileDoesNotPreventYesterdayOrHistoricalWork()throws Exception{
@@ -76,22 +76,37 @@ public class NotificationSyncPolicyTest {
                 ?NotificationSyncPolicy.Visit.HELD:NotificationSyncPolicy.Visit.UPLOADED,count);
         assertEquals(1,count.held);assertEquals(2,count.uploaded);
     }
-    @Test public void periodicAuditsAreBoundedAndRotated()throws Exception{
+    @Test public void allFilesAreConsideredEvenWhenTheirOldMetadataWasUnchanged()throws Exception{
         var work=new ArrayList<NotificationSyncPolicy.Entry<String>>();
         for(int i=4;i>=0;i--)work.add(new NotificationSyncPolicy.Entry<>("audit"+i,TODAY,true,i,1));
         var count=new NotificationSyncPolicy.Count();List<String> order=new ArrayList<>();
         NotificationSyncPolicy.pass(work,TODAY,YESTERDAY,false,()->{},()->true,e->{order.add(e.item);return NotificationSyncPolicy.Visit.SAME;},count);
-        assertEquals(List.of("audit0","audit1","audit2"),order);assertEquals(3,count.checked);assertEquals(0,count.uploaded);
+        assertEquals(List.of("audit0","audit1","audit2","audit3","audit4"),order);assertEquals(5,count.checked);assertEquals(0,count.uploaded);
     }
-    @Test public void optionalHistoricalAuditsCannotCauseAnEndlessImmediateRetry()throws Exception{
+    @Test public void shortPassRecordsRemainingFilesInsteadOfDroppingHistoricalFiles()throws Exception{
         var work=new ArrayList<NotificationSyncPolicy.Entry<String>>();
         for(int i=0;i<12;i++)work.add(new NotificationSyncPolicy.Entry<>("audit"+i,TODAY,true,i,1));
         var full=new NotificationSyncPolicy.Count();
         NotificationSyncPolicy.pass(work,TODAY,YESTERDAY,true,()->{},()->true,e->NotificationSyncPolicy.Visit.SAME,full);
-        assertEquals(6,full.checked);assertFalse(full.remaining);
+        assertEquals(12,full.checked);assertFalse(full.remaining);
         var shortBudget=new NotificationSyncPolicy.Count();
         NotificationSyncPolicy.pass(work,TODAY,YESTERDAY,true,()->{},()->shortBudget.checked<2,e->NotificationSyncPolicy.Visit.SAME,shortBudget);
-        assertEquals(2,shortBudget.checked);assertFalse(shortBudget.remaining);
+        assertEquals(2,shortBudget.checked);assertTrue(shortBudget.remaining);
+    }
+    @Test public void passResumesWithOldestUnseenFilesWhenTimeBudgetIsShort()throws Exception{
+        long[] last=new long[30];int[] seen=new int[30];
+        for(int round=1;round<=6;round++){
+            final int age=round;
+            var work=new ArrayList<NotificationSyncPolicy.Entry<Integer>>();
+            for(int i=0;i<30;i++)work.add(new NotificationSyncPolicy.Entry<>(i,TODAY,true,last[i],i));
+            var count=new NotificationSyncPolicy.Count();
+            NotificationSyncPolicy.pass(work,TODAY,YESTERDAY,false,()->{},()->count.unchanged<5,e->{
+                last[e.item]=age;seen[e.item]++;
+                return NotificationSyncPolicy.Visit.UNCHANGED;
+            },count);
+            assertEquals(5,count.unchanged);assertTrue(count.remaining);
+        }
+        for(int read:seen)assertEquals(1,read);
     }
     @Test public void writeCountDoesNotIncludeBytesAlreadyInDrive()throws Exception{
         NotificationSyncLogicTest.X x=new NotificationSyncLogicTest.X();
