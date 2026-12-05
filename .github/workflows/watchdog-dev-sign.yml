@@ -1,0 +1,211 @@
+name: Watchdog DEV build and sign
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Build and smoke only, or sign DEV using the registered key
+        type: choice
+        default: smoke
+        options: [smoke, sign-dev]
+      dev_tag:
+        description: Existing GitHub DEV tag
+        type: string
+        required: true
+        default: v0.1.0-dev17
+      source_sha:
+        description: Expected GitHub commit
+        type: string
+        required: true
+        default: 5fe4ea37092aeba43db055c41b215d7d0c56d688
+      source_tree:
+        description: Expected Git tree
+        type: string
+        required: true
+        default: 57e2fc207abf8a108b7368f12d5aee4b7a6384e3
+      version_code:
+        description: Expected Android versionCode
+        type: string
+        required: true
+        default: '100017'
+permissions:
+  contents: read
+env:
+  PACKAGE: com.shaterguy.termuxwatchdog
+  EXPECTED_CERT: 31b19b19e934e1d32b570160e4252aef7b27935a45bb3a6ea56cc5f18f395a54
+  DEV_TAG: ${{ inputs.dev_tag }}
+  SOURCE_SHA: ${{ inputs.source_sha }}
+  SOURCE_TREE: ${{ inputs.source_tree }}
+  DEV_CODE: ${{ inputs.version_code }}
+jobs:
+  verify-dev:
+    runs-on: ubuntu-24.04
+    environment: watchdog-dev-signing
+    timeout-minutes: 24
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify source and build without signing secrets
+        id: build
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_REPOSITORY" = shaterguy/termux-watchdog-android
+          [[ "$DEV_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev[1-9][0-9]{0,5}$ ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$DEV_CODE" =~ ^[1-9][0-9]{0,8}$ ]]
+          src="$RUNNER_TEMP/watchdog-source"
+          in="$RUNNER_TEMP/watchdog-input"
+          out="$RUNNER_TEMP/watchdog-output"
+          mkdir "$in" "$out"
+          git init -q "$src"
+          git -C "$src" fetch --quiet --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$DEV_TAG"
+          test "$(git -C "$src" rev-parse 'FETCH_HEAD^{commit}')" = "$SOURCE_SHA"
+          test "$(git -C "$src" rev-parse 'FETCH_HEAD^{tree}')" = "$SOURCE_TREE"
+          git -C "$src" archive "$SOURCE_SHA" | tar -xf - -C "$in"
+          printf 'DEV_SOURCE=%s\nDEV_TREE=%s\n' "$SOURCE_SHA" "$SOURCE_TREE"
+          jdk="$(realpath "$JAVA_HOME_21_X64")"
+          sdk="$(realpath "$ANDROID_HOME")"
+          "$jdk/bin/java" -version
+          test -r "$sdk/platforms/android-36/android.jar"
+          test -x "$sdk/build-tools/36.0.0/aapt"
+          zip="$RUNNER_TEMP/gradle-9.9.3-bin.zip"
+          curl -fsSL --retry 2 https://services.gradle.org/distributions/gradle-9.9.3-bin.zip -o "$zip"
+          printf '%s  %s\n' 4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b "$zip" | sha256sum -c -
+          unzip -q "$zip" -d "$RUNNER_TEMP"
+          docker pull --quiet ubuntu:24.04
+          image="$(docker image inspect ubuntu:24.04 --format '{{.Id}}')"
+          printf 'DEV_BUILD_CONTAINER=%s\n' "$image"
+          uid="$(id -u)"; gid="$(id -g)"
+          docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --user "$uid:$gid" \
+            --tmpfs "/work:rw,exec,nosuid,nodev,size=5g,uid=$uid,gid=$gid,mode=0750" \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g,mode=1777 \
+            --mount "type=bind,src=$in,dst=/input,readonly" \
+            --mount "type=bind,src=$out,dst=/output" \
+            --mount "type=bind,src=$jdk,dst=/jdk,readonly" \
+            --mount "type=bind,src=$sdk,dst=/sdk,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/gradle-9.9.3,dst=/gradle,readonly" \
+            --env JAVA_HOME=/jdk --env ANDROID_HOME=/sdk --env HOME=/work \
+            --env GRADLE_USER_HOME=/work/gradle-home --env LANG=C.UTF-8 \
+            "$image" /bin/bash -euc '
+              mkdir /work/src
+              cp -R /input/. /work/src/
+              cd /work/src
+              /gradle/bin/gradle --no-daemon --console=plain :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
+              cp app/build/outputs/apk/release/app-release-unsigned.apk /output/unsigned.apk
+              cp -R app/build/test-results/testReleaseUnitTest /output/unit-results
+            '
+          python3 - "$out/unit-results" <<'PY'
+          import glob, sys, xml.etree.ElementTree as ET
+          results = [ET.parse(f).getroot() for f in glob.glob(sys.argv[1] + '/TEST-*.xml')]
+          assert results
+          stats = {k: sum(int(x.get(k, '0')) for x in results) for k in ('tests', 'failures', 'errors', 'skipped')}
+          assert stats['tests'] > 0 and not any(stats[k] for k in ('failures', 'errors', 'skipped')), stats
+          print('DEV_UNIT_TESTS', stats)
+          PY
+          test -z "$(find "$out" -type l -print -quit)"
+          apk="$out/unsigned.apk"
+          test -s "$apk" && test ! -L "$apk"
+          ver="$(cut -c2- <<< "$DEV_TAG")"
+          badging="$("$sdk/build-tools/36.0.0/aapt" dump badging "$apk")"
+          [[ "$badging" == "package: name='$PACKAGE' versionCode='$DEV_CODE' versionName='$ver'"* ]]
+          sha="$(sha256sum "$apk" | cut -d' ' -f1)"
+          printf 'unsigned_sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          printf 'DEV_UNSIGNED_SHA256=%s\n' "$sha"
+      - name: Signing smoke with a disposable key and unrelated package
+        run: |
+          set -euo pipefail
+          umask 077
+          d="$(mktemp -d "$RUNNER_TEMP/watchdog-smoke.XXXXXXXX")"
+          trap 'rm -rf -- "$d"' EXIT
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          export JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$PATH"
+          export SMOKE_PASSWORD="$(openssl rand -hex 24)"
+          keytool -genkeypair -keystore "$d/temp.p12" -storetype PKCS12 -storepass:env SMOKE_PASSWORD \
+            -alias smoke -dname 'CN=GitHub CI smoke only' -keyalg RSA -keysize 2048 -validity 1 >/dev/null 2>&1
+          printf '%s\n' '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.watchdog.signing.smoke" android:versionCode="1" android:versionName="1"><application /></manifest>' > "$d/AndroidManifest.xml"
+          "$tools/aapt2" link --manifest "$d/AndroidManifest.xml" -I "$ANDROID_HOME/platforms/android-36/android.jar" \
+            --min-sdk-version 26 --target-sdk-version 36 -o "$d/unsigned.apk"
+          "$tools/zipalign" -f -P 16 4 "$d/unsigned.apk" "$d/aligned.apk"
+          "$tools/apksigner" sign --ks "$d/temp.p12" --ks-key-alias smoke --ks-pass env:SMOKE_PASSWORD \
+            --key-pass env:SMOKE_PASSWORD --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
+            --out "$d/smoke.apk" "$d/aligned.apk"
+          verified="$("$tools/apksigner" verify --verbose --print-certs "$d/smoke.apk")"
+          grep -Fxq 'Verified using v2 scheme (APK Signature Scheme v2): true' <<< "$verified"
+          grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$verified"
+          got="$(awk -F ': ' '/^Signer #1 certificate SHA-256 digest:/{print $2}' <<< "$verified")"
+          known="$(keytool -exportcert -keystore "$d/temp.p12" -storepass:env SMOKE_PASSWORD -alias smoke | sha256sum | cut -d' ' -f1)"
+          test "$got" = "$known"
+          cat > "$RUNNER_TEMP/watchdog-cert-guard.sh" <<'SH'
+          require_registered_cert() { [[ "$1" =~ ^[0-9a-f]{64}$ && "$1" == "$EXPECTED_CERT" ]]; }
+          SH
+          source "$RUNNER_TEMP/watchdog-cert-guard.sh"
+          require_registered_cert "$EXPECTED_CERT"
+          if require_registered_cert "$got"; then
+            printf '::error::Disposable smoke certificate was not rejected by the DEV guard.\n'; exit 1
+          fi
+          aapt="$tools/aapt"
+          test "$("$aapt" dump badging "$d/smoke.apk" | awk '/^package:/{print $2}')" = "name='com.example.watchdog.signing.smoke'"
+          printf 'SIGNING_SMOKE=PASS; valid fixture signature verified; wrong DEV certificate rejected\n'
+      - name: Sign DEV only with the registered certificate
+        id: sign
+        if: ${{ inputs.mode == 'sign-dev' }}
+        env:
+          UNSIGNED_SHA: ${{ steps.build.outputs.unsigned_sha }}
+          WATCHDOG_DEV_KEYSTORE_B64: ${{ secrets.WATCHDOG_DEV_KEYSTORE_B64 }}
+          WATCHDOG_DEV_KEYSTORE_PASSWORD: ${{ secrets.WATCHDOG_DEV_KEYSTORE_PASSWORD }}
+          WATCHDOG_DEV_KEY_ALIAS: ${{ secrets.WATCHDOG_DEV_KEY_ALIAS }}
+          WATCHDOG_DEV_KEY_PASSWORD: ${{ secrets.WATCHDOG_DEV_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for k in WATCHDOG_DEV_KEYSTORE_B64 WATCHDOG_DEV_KEYSTORE_PASSWORD WATCHDOG_DEV_KEY_ALIAS WATCHDOG_DEV_KEY_PASSWORD; do
+            if [[ -z "$(printenv "$k")" ]]; then
+              printf '::error::Registered DEV signer is not configured. Build and smoke results above remain valid.\n'; exit 1
+            fi
+          done
+          [[ "$UNSIGNED_SHA" =~ ^[0-9a-f]{64}$ ]]
+          d="$(mktemp -d "$RUNNER_TEMP/watchdog-sign.XXXXXXXX")"
+          trap 'rm -rf -- "$d"' EXIT
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          export JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$PATH"
+          apk="$RUNNER_TEMP/watchdog-output/unsigned.apk"
+          test -s "$apk" && test ! -L "$apk"
+          printf '%s  %s\n' "$UNSIGNED_SHA" "$apk" | sha256sum -c -
+          printf '%s' "$WATCHDOG_DEV_KEYSTORE_B64" | base64 -d > "$d/registered.keystore"
+          unset WATCHDOG_DEV_KEYSTORE_B64
+          registered="$(keytool -exportcert -keystore "$d/registered.keystore" \
+            -storepass:env WATCHDOG_DEV_KEYSTORE_PASSWORD -alias "$WATCHDOG_DEV_KEY_ALIAS" | sha256sum | cut -d' ' -f1)"
+          source "$RUNNER_TEMP/watchdog-cert-guard.sh"
+          if ! require_registered_cert "$registered"; then
+            printf '::error::Wrong DEV signing certificate; no APK was signed.\n'; exit 1
+          fi
+          "$tools/zipalign" -f -P 16 4 "$apk" "$d/aligned.apk"
+          "$tools/apksigner" sign --ks "$d/registered.keystore" --ks-key-alias "$WATCHDOG_DEV_KEY_ALIAS" \
+            --ks-pass env:WATCHDOG_DEV_KEYSTORE_PASSWORD --key-pass env:WATCHDOG_DEV_KEY_PASSWORD \
+            --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
+            --out "$d/signed.apk" "$d/aligned.apk"
+          unset WATCHDOG_DEV_KEYSTORE_PASSWORD WATCHDOG_DEV_KEY_PASSWORD WATCHDOG_DEV_KEY_ALIAS
+          verified="$("$tools/apksigner" verify --verbose --print-certs "$d/signed.apk")"
+          grep -Fxq 'Number of signers: 1' <<< "$verified"
+          grep -Fxq 'Verified using v2 scheme (APK Signature Scheme v2): true' <<< "$verified"
+          grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$verified"
+          got="$(awk -F ': ' '/^Signer #1 certificate SHA-256 digest:/{print $2}' <<< "$verified")"
+          test "$got" = "$EXPECTED_CERT"
+          "$tools/zipalign" -c -P 16 4 "$d/signed.apk"
+          ver="$(cut -c2- <<< "$DEV_TAG")"
+          badging="$("$tools/aapt" dump badging "$d/signed.apk")"
+          [[ "$badging" == "package: name='$PACKAGE' versionCode='$DEV_CODE' versionName='$ver'"* ]]
+          signed="$RUNNER_TEMP/Termux-Watchdog-$ver.apk"
+          install -m 0644 "$d/signed.apk" "$signed"
+          printf 'path=%s\n' "$signed" >> "$GITHUB_OUTPUT"
+          printf 'DEV_SIGNED_SHA256=%s\nDEV_CERT_SHA256=%s\n' "$(sha256sum "$signed" | cut -d' ' -f1)" "$got"
+      - name: Stage verified signed DEV APK
+        if: ${{ inputs.mode == 'sign-dev' && steps.sign.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Termux-Watchdog-${{ inputs.dev_tag }}-signed-${{ github.run_attempt }}
+          path: ${{ steps.sign.outputs.path }}
+          if-no-files-found: error
+          retention-days: 3
