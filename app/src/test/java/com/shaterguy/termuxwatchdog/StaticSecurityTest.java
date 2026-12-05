@@ -117,8 +117,8 @@ public final class StaticSecurityTest {
         assertTrue(alarm.contains("if (!stateStore.monitoringEnabled())"));
         assertTrue(rearm.contains("if (!stateStore.monitoringEnabled())"));
         assertTrue(service.contains("if (!stateStore.monitoringEnabled())"));
-        assertTrue(activity.contains("Watchdog 중지"));
-        assertTrue(activity.contains("Watchdog 시작"));
+        assertTrue(activity.contains("자동복구 감시 중지"));
+        assertTrue(activity.contains("자동복구 감시 시작"));
         assertTrue(activity.contains("Termux 실행환경"));
         assertTrue(activity.contains("Drive Worker"));
         assertTrue(activity.contains("장애 기록"));
