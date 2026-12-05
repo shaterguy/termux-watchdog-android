@@ -11,7 +11,7 @@ final class NotificationSyncLogic {
     static boolean toggle(SwitchPort p,boolean on){if(on&&!p.ready())return false;if(!p.persist(on))return false;
         if(!on){p.stop();p.status("꺼짐");return true;}
         if(!p.arm()){p.persist(false);p.stop();p.status("예약하지 못했습니다. 다시 켜 주세요.");return false;}
-        p.status("예약됨 · 네트워크 연결을 기다립니다.");return true;}
+        return true;}
     interface Attempt<T> { T run(boolean rejected)throws Exception; }
     static class HttpFault extends IOException { final int status;HttpFault(int s){super("http:"+s);status=s;} }
     static <T> T retry401(Attempt<T> attempt)throws Exception{try{return attempt.run(false);}catch(HttpFault e){if(e.status!=401)throw e;return attempt.run(true);}}
@@ -33,13 +33,24 @@ final class NotificationSyncLogic {
     interface Port {
         List<String> find(String parent,String name)throws Exception; Remote meta(String id)throws Exception; byte[] read(String id)throws Exception;
         String reserve()throws Exception; void create(String id,String p,String n,byte[] bytes)throws Exception;
+        default boolean createWithResult(String id,String p,String n,byte[] bytes)throws Exception {
+            create(id,p,n,bytes);return true;
+        }
         void update(String id,String etag,byte[] bytes)throws Exception;
     }
     interface Ledger {String last(String p,String name);String pending(String parent,String name);void hold(String parent,String name,String id)throws Exception;void verified(String p,String n,String id,String hash)throws Exception;}
     interface Gate {void check()throws Exception;}
     static final class Hold extends IOException {Hold(String s){super(s);}}
     static boolean valid(Remote r,String p,String n){return r!=null&&r.safe&&p.equals(r.parent)&&n.equals(r.name);}
+    static final class Report {
+        final String id;final boolean uploaded;
+        Report(String id,boolean uploaded){this.id=id;this.uploaded=uploaded;}
+    }
     static String sync(Port d,Ledger ledger,Gate gate,String p,String n,byte[] b,long localTime)throws Exception {
+        return syncReport(d,ledger,gate,p,n,b,localTime).id;
+    }
+    static Report syncReport(Port d,Ledger ledger,Gate gate,String p,String n,byte[] b,long localTime)throws Exception {
+        boolean uploaded=false;
         if(!eligible(n)||b.length==0||b.length>LIMIT)throw new Hold("source");
         gate.check();String md=hash(b,"MD5");List<String> ids=d.find(p,n);String id;String last=ledger.last(p,n);
         if(ids.isEmpty()){
@@ -47,7 +58,7 @@ final class NotificationSyncLogic {
             id=ledger.pending(p,n);
             if(id.isEmpty()){id=d.reserve();ledger.hold(p,n,id);}
             // Keep reserved ID across timeouts. A retry cannot create a second object.
-            gate.check();d.create(id,p,n,b);
+            gate.check();uploaded=d.createWithResult(id,p,n,b);
         }else{
             if(ids.size()!=1)throw new Hold("duplicate");id=ids.get(0);Remote old=d.meta(id);
             if(!valid(old,p,n)||(!last.isEmpty()&&!last.startsWith(id+":")))throw new Hold("unsafe");
@@ -57,13 +68,13 @@ final class NotificationSyncLogic {
                 if(before.length!=old.size||!hash(before,"MD5").equals(old.md5))throw new Hold("changed");
                 for(int i=0;i<before.length;i++)if(before[i]!=b[i])throw new Hold("remote");
                 Remote now=d.meta(id);if(!valid(now,p,n)||!Objects.equals(old.etag,now.etag)||!Objects.equals(old.version,now.version)||old.size!=now.size||old.modified!=now.modified||!old.md5.equals(now.md5))throw new Hold("changed");
-                gate.check();d.update(id,old.etag,b);
+                gate.check();d.update(id,old.etag,b);uploaded=true;
             }
         }
         gate.check();List<String> after=d.find(p,n);
         if(after.size()!=1||!id.equals(after.get(0)))throw new IOException("unconfirmed");
         Remote end=d.meta(id);
         if(!valid(end,p,n)||end.size!=b.length||!md.equals(end.md5))throw new IOException("unconfirmed");
-        gate.check();ledger.verified(p,n,id,md);return id;
+        gate.check();ledger.verified(p,n,id,md);return new Report(id,uploaded);
     }
 }

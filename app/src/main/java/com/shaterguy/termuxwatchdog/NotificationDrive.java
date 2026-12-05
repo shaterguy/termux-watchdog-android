@@ -1,6 +1,7 @@
 package com.shaterguy.termuxwatchdog;
 
 import android.content.Context;
+import android.net.Network;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.io.*;
@@ -12,8 +13,9 @@ import javax.net.ssl.HttpsURLConnection;
 final class NotificationDrive implements NotificationSyncLogic.Port {
     private static final String API="https://www.googleapis.com/drive/v3/", UP="https://www.googleapis.com/upload/drive/v3/";
     private static final String F="id,name,mimeType,parents,ownedByMe,shared,trashed,size,md5Checksum,version,modifiedTime,capabilities(canEdit,canAddChildren)";
-    private final Context app; private final NotificationSyncLogic.Gate gate; private String token;
-    NotificationDrive(Context ctx,NotificationSyncLogic.Gate gate){app=ctx.getApplicationContext();this.gate=gate;}
+    private final Context app; private final NotificationSyncLogic.Gate gate; private final Network network; private String token;
+    NotificationDrive(Context ctx,NotificationSyncLogic.Gate gate){this(ctx,gate,null);}
+    NotificationDrive(Context ctx,NotificationSyncLogic.Gate gate,Network network){app=ctx.getApplicationContext();this.gate=gate;this.network=network;}
     static final class Fault extends NotificationSyncLogic.HttpFault {Fault(int status){super(status);}}
     static final class AuthNeeded extends IOException {}
     static final class Reply {final byte[] bytes; final String etag;Reply(byte[] b,String e){bytes=b;etag=e;} JSONObject json()throws Exception{return new JSONObject(new String(bytes,StandardCharsets.UTF_8));}}
@@ -25,10 +27,10 @@ final class NotificationDrive implements NotificationSyncLogic.Port {
     static boolean legalId(String s){return s!=null&&s.matches("[A-Za-z0-9_-]{10,180}");}
     private static String id(String s)throws NotificationSyncLogic.Hold {if(!legalId(s))throw new NotificationSyncLogic.Hold("ID");return s;}
     private Reply request(String method,String url,byte[] b,String type,String match,int max)throws Exception {
-        if(token==null)token=access(null);
+        gate.check();if(token==null)token=access(null);
         try{return NotificationSyncLogic.retry401(rejected->{
-            if(rejected)token=access(token);
-            gate.check();HttpsURLConnection c=(HttpsURLConnection)new URL(url).openConnection();
+            gate.check();if(rejected)token=access(token);
+            gate.check();URL u=new URL(url);HttpsURLConnection c=(HttpsURLConnection)(network==null?u.openConnection():network.openConnection(u));
             try{
                 c.setInstanceFollowRedirects(false);c.setConnectTimeout(10000);c.setReadTimeout(18000);c.setUseCaches(false);c.setRequestMethod(method);
                 c.setRequestProperty("Authorization","Bearer "+token);c.setRequestProperty("Accept-Encoding","identity");
@@ -65,11 +67,12 @@ final class NotificationDrive implements NotificationSyncLogic.Port {
         return new NotificationSyncLogic.Remote(i,x.optString("name"),x.optString("md5Checksum"),tag,p,x.optLong("size",-1),when,ok,x.optString("version"));}
     public byte[] read(String i)throws Exception{return request("GET",API+"files/"+id(i)+"?alt=media",null,null,null,NotificationSyncLogic.LIMIT).bytes;}
     public String reserve()throws Exception{return id(request("GET",API+"files/generateIds?count=1&space=drive&type=files",null,null,null,8192).json().getJSONArray("ids").getString(0));}
-    public void create(String i,String p,String n,byte[] bytes)throws Exception {
+    public void create(String i,String p,String n,byte[] bytes)throws Exception {createWithResult(i,p,n,bytes);}
+    @Override public boolean createWithResult(String i,String p,String n,byte[] bytes)throws Exception {
         JSONObject j=new JSONObject().put("id",id(i)).put("name",n).put("mimeType","text/plain").put("parents",new JSONArray().put(id(p)));
         String b="wd"+UUID.randomUUID();ByteArrayOutputStream out=new ByteArrayOutputStream();
         out.write(("--"+b+"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"+j+"\r\n--"+b+"\r\nContent-Type: text/plain\r\n\r\n").getBytes(StandardCharsets.UTF_8));out.write(bytes);out.write(("\r\n--"+b+"--\r\n").getBytes(StandardCharsets.US_ASCII));
-        try{request("POST",UP+"files?uploadType=multipart&fields=id",out.toByteArray(),"multipart/related; boundary="+b,null,16384);}catch(Fault ex){if(ex.status!=409)throw ex;} // same reserved ID may have already reached Drive; caller verifies its content.
+        try{request("POST",UP+"files?uploadType=multipart&fields=id",out.toByteArray(),"multipart/related; boundary="+b,null,16384);return true;}catch(Fault ex){if(ex.status!=409)throw ex;return false;} // same reserved ID may have already reached Drive; caller verifies its content.
     }
     public void update(String i,String etag,byte[] bytes)throws Exception{
         if(etag!=null&&etag.startsWith("v2:")){request("PUT","https://www.googleapis.com/upload/drive/v2/files/"+id(i)+"?uploadType=media&fields=id",bytes,"text/plain",etag.substring(3),16384);return;}

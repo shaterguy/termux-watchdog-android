@@ -1,54 +1,342 @@
 package com.shaterguy.termuxwatchdog;
 
-import android.app.job.*;
-import android.content.*;
+import android.app.job.JobInfo;
+import android.app.job.JobParameters;
+import android.app.job.JobScheduler;
+import android.app.job.JobService;
+import android.content.ComponentName;
+import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import java.io.*;
-import java.util.concurrent.*;
+import android.os.PersistableBundle;
+import android.os.SystemClock;
+import java.io.IOException;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Collections;
+import java.util.Set;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class NotificationSyncJob extends JobService {
     static final int PERIOD=0x574410, ONCE=0x574411;
-    static final Object GUARD=new Object();
-    private static final ExecutorService queue=Executors.newSingleThreadExecutor();
-    private final ConcurrentHashMap<Integer,AtomicBoolean> active=new ConcurrentHashMap<>();
-    static JobScheduler sched(Context c){return (JobScheduler)c.getSystemService(Context.JOB_SCHEDULER_SERVICE);}
-    static boolean arm(Context c,boolean immediate){JobScheduler s=sched(c);if(s==null)return false;ComponentName n=new ComponentName(c,NotificationSyncJob.class);
-        if(s.getPendingJob(PERIOD)==null&&s.schedule(new JobInfo.Builder(PERIOD,n).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPeriodic(15*60_000L).setPersisted(true).build())!=JobScheduler.RESULT_SUCCESS)return false;
-        return !immediate||s.getPendingJob(ONCE)!=null||s.schedule(new JobInfo.Builder(ONCE,n).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setMinimumLatency(0).setBackoffCriteria(60000,JobInfo.BACKOFF_POLICY_EXPONENTIAL).build())==JobScheduler.RESULT_SUCCESS;}
-    static boolean enabled(Context c,boolean yes){synchronized(GUARD){NotificationSources s=new NotificationSources(c);
-        return NotificationSyncLogic.toggle(new NotificationSyncLogic.SwitchPort(){
-            public boolean ready(){return s.grant()&&NotificationDrive.legalId(s.dest());}
-            public boolean persist(boolean on){return s.pref.edit().putBoolean("enabled",on).putString("generation",java.util.UUID.randomUUID().toString()).commit();}
-            public boolean arm(){return NotificationSyncJob.arm(c,true);}
-            public void stop(){sched(c).cancel(PERIOD);sched(c).cancel(ONCE);}
-            public void status(String msg){s.status(msg);}
-        },yes);}}
-    @Override public boolean onStartJob(JobParameters p){AtomicBoolean stop=new AtomicBoolean();active.put(p.getJobId(),stop);queue.execute(()->{
-        boolean retry=work(stop,p.getJobId()==ONCE);new Handler(Looper.getMainLooper()).post(()->{if(active.remove(p.getJobId(),stop)&&!stop.get())jobFinished(p,retry);});
-    });return true;}
-    @Override public boolean onStopJob(JobParameters p){AtomicBoolean f=active.remove(p.getJobId());if(f!=null)f.set(true);return new NotificationSources(this).enabled();}
-    @Override public void onDestroy(){for(AtomicBoolean f:active.values())f.set(true);active.clear();super.onDestroy();}
-    private boolean work(AtomicBoolean stop,boolean fullAudit){NotificationSources s=new NotificationSources(this);if(!s.enabled())return false;String generation=s.pref.getString("generation","");
-        java.util.function.BooleanSupplier current=()->!stop.get()&&s.enabled()&&generation.equals(s.pref.getString("generation",""));
-        NotificationSyncLogic.Gate g=()->{if(!current.getAsBoolean()||Thread.currentThread().isInterrupted())throw new InterruptedException();};
-        try{g.check();if(!s.grant()){s.status("원본 폴더 읽기 권한을 다시 연결해 주세요.");return false;}
-            String folder=s.dest();NotificationDrive d=new NotificationDrive(this,g);d.checkFolder(folder);int sent=0,held=0;boolean transientFailure=false;
-            java.util.List<NotificationSources.Item> items=s.items();held+=s.duplicateCount;items.sort((a,b)->Long.compare(s.auditAge(a),s.auditAge(b)));int audits=0;
-            for(NotificationSources.Item i:items){g.check();boolean audit=s.unchanged(i);if(audit&&!fullAudit&&audits>=3)continue;if(audit){audits++;s.audited(i);}
-                try{byte[] bytes=s.snapshot(i);d.checkFolder(folder);NotificationSyncLogic.sync(d,s,g,folder,i.name,bytes,i.time);g.check();s.mark(i);s.audited(i);sent++;}
-                catch(NotificationSyncLogic.Hold ex){held++;}
-                catch(NotificationDrive.Fault ex){if(ex.status==403||ex.status==404||ex.status==412){held++;}else throw ex;}
-                catch(NotificationDrive.AuthNeeded ex){throw ex;}
-                catch(IOException ex){transientFailure=true;break;}
+    private static final long BUDGET_MS=110_000L;
+    private static final long BACKOFF_MS=60_000L;
+    private static final Object LOCK=new Object();
+    private static final ExecutorService QUEUE=Executors.newSingleThreadExecutor();
+    private static Ticket running,visible;
+    private static final Set<Ticket> QUEUED_JOBS=Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Map<JobParameters,Ticket> active=new IdentityHashMap<>();
+    private final Handler main=new Handler(Looper.getMainLooper());
+
+    private static final class Ticket {
+        final String generation;
+        final Object owner;
+        final boolean full,force;
+        final Network network;
+        final AtomicBoolean stopped=new AtomicBoolean();
+        Ticket(NotificationSources s,Object owner,boolean full,boolean force,Network network){
+            generation=s.pref.getString("generation","");this.owner=owner;this.full=full;this.force=force;this.network=network;
+        }
+        boolean current(NotificationSources s){
+            return NotificationSyncPolicy.current(generation,s.pref.getString("generation",""),s.enabled(),stopped.get());
+        }
+    }
+    private static JobScheduler scheduler(Context c){return c.getSystemService(JobScheduler.class);}
+    static ConnectivityManager connectivity(Context c){return c.getSystemService(ConnectivityManager.class);}
+    static boolean verifiedNetwork(NetworkCapabilities caps){
+        return caps!=null&&caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                &&caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    }
+    private static Network validated(Context c){
+        ConnectivityManager m=connectivity(c);if(m==null)return null;
+        Network n=m.getActiveNetwork();
+        return n!=null&&verifiedNetwork(m.getNetworkCapabilities(n))?n:null;
+    }
+    private static boolean schedule(Context c,int id,String generation){
+        JobScheduler s=scheduler(c);
+        if(s==null)return false;
+        try{
+            JobInfo existing=s.getPendingJob(id);
+            if(existing!=null&&generation.equals(existing.getExtras().getString("epoch","")))return true;
+            // A dev14 job has no epoch. Replace it once; do not reset a current cadence or backoff.
+            PersistableBundle data=new PersistableBundle();data.putString("epoch",generation);
+            JobInfo.Builder b=new JobInfo.Builder(id,new ComponentName(c,NotificationSyncJob.class))
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setExtras(data);
+            if(id==PERIOD)b.setPeriodic(NotificationSyncPolicy.INTERVAL_MS).setPersisted(true);
+            else b.setBackoffCriteria(BACKOFF_MS,JobInfo.BACKOFF_POLICY_EXPONENTIAL);
+            return s.schedule(b.build())==JobScheduler.RESULT_SUCCESS;
+        }catch(RuntimeException e){return false;}
+    }
+    private static boolean ensurePeriodic(Context c,NotificationSources s){
+        boolean ok=schedule(c,PERIOD,s.pref.getString("generation",""));
+        if(s.pref.getBoolean("period_error",false)==ok)s.pref.edit().putBoolean("period_error",!ok).apply();
+        return ok;
+    }
+    private static void cancel(Context c){
+        JobScheduler s=scheduler(c);
+        if(s!=null){s.cancel(PERIOD);s.cancel(ONCE);}
+    }
+    static boolean setEnabled(Context c,Object owner,boolean on){
+        Context app=c.getApplicationContext();NotificationSources s=new NotificationSources(app);
+        synchronized(LOCK){
+            boolean changed=NotificationSyncLogic.toggle(new NotificationSyncLogic.SwitchPort(){
+                public boolean ready(){return s.grant()&&NotificationDrive.legalId(s.dest());}
+                public boolean persist(boolean enabled){
+                    return s.pref.edit().putBoolean("enabled",enabled).putString("generation",UUID.randomUUID().toString())
+                            .putBoolean("launch_pending",enabled).remove("last_attempt").remove("last_finished").remove("outcome_v2").commit();
+                }
+                public boolean arm(){return ensurePeriodic(app,s);}
+                public void stop(){
+                    if(visible!=null){visible.stopped.set(true);visible=null;}
+                    if(running!=null)running.stopped.set(true);
+                    cancel(app);
+                }
+                public void status(String msg){s.status(msg);}
+            },on);
+            if(changed&&on)activate(app,s,owner,true);
+            return changed;
+        }
+    }
+    static void request(Context c,Object owner){
+        Context app=c.getApplicationContext();NotificationSources s=new NotificationSources(app);
+        synchronized(LOCK){
+            if(!readyForRun(s))return;
+            ensurePeriodic(app,s);activate(app,s,owner,true);
+        }
+    }
+    static void foregroundEntered(Context c,Object owner){
+        Context app=c.getApplicationContext();NotificationSources s=new NotificationSources(app);
+        synchronized(LOCK){
+            if(!s.enabled())return;
+            if(!readyForRun(s)){ensurePeriodic(app,s);return;}
+            Network n=validated(app);
+            NotificationSyncPolicy.reenter(dispatch(app,s,owner,n,false),true,n!=null,
+                    s.pref.getBoolean("launch_pending",false),s.pref.getLong("last_attempt",0),System.currentTimeMillis());
+        }
+    }
+    static void foregroundExited(Context c,Object owner){
+        Context app=c.getApplicationContext();NotificationSources s=new NotificationSources(app);
+        synchronized(LOCK){
+            Ticket t=visible;
+            if(t==null||t.owner!=owner)return;
+            boolean current=t.current(s);
+            t.stopped.set(true);visible=null;
+            if(current){s.pref.edit().putBoolean("launch_pending",true).apply();defer(app,s);}
+        }
+    }
+    private static boolean readyForRun(NotificationSources s){
+        if(!s.enabled())return false;
+        if(!s.grant()||!NotificationDrive.legalId(s.dest())){
+            s.pref.edit().putString("outcome_v2","원본 폴더와 Drive 연결을 다시 확인해 주세요.").apply();
+            return false;
+        }
+        return true;
+    }
+    private static void activate(Context app,NotificationSources s,Object owner,boolean force){
+        Network n=validated(app);
+        NotificationSyncPolicy.activate(dispatch(app,s,owner,n,force),n!=null);
+    }
+    private static NotificationSyncPolicy.Dispatch dispatch(Context app,NotificationSources s,Object owner,Network n,boolean force){
+        return new NotificationSyncPolicy.Dispatch(){
+            public boolean ensurePeriodic(){return NotificationSyncJob.ensurePeriodic(app,s);}
+            public boolean foreground(){return startVisible(app,s,owner,n,force);}
+            public boolean defer(){return NotificationSyncJob.defer(app,s);}
+        };
+    }
+    private static boolean defer(Context app,NotificationSources s){
+        s.pref.edit().putBoolean("launch_pending",true).apply();
+        boolean ok=schedule(app,ONCE,s.pref.getString("generation",""));
+        if(!ok)s.pref.edit().putString("outcome_v2","바로 실행 예약을 접수하지 못했습니다.").apply();
+        return ok;
+    }
+    private static boolean startVisible(Context app,NotificationSources s,Object owner,Network n,boolean force){
+        if(visible!=null&&visible.current(s)||running!=null&&running.current(s))return true;
+        for(Ticket queued:QUEUED_JOBS)if(queued.current(s))return true;
+        Ticket t=new Ticket(s,owner,true,force,n);
+        visible=t;
+        s.pref.edit().putBoolean("launch_pending",true).apply();
+        QUEUE.execute(()->{
+            boolean retry=run(app,t);
+            synchronized(LOCK){
+                if(visible==t){
+                    visible=null;
+                    if(retry&&t.current(s))defer(app,s);
+                }
             }
-            g.check();String time=new java.text.SimpleDateFormat("MM.dd HH:mm",java.util.Locale.KOREA).format(new java.util.Date());
-            s.status(time+" 확인 완료 "+sent+"개"+(held==0?"":" · 충돌 또는 작성 중 "+held+"개 보존")+(transientFailure?" · 연결 재시도":""));return transientFailure;
-        }catch(InterruptedException e){return false;}catch(NotificationDrive.Fault e){if(current.getAsBoolean())s.status(e.status==403||e.status==404?"Drive 폴더 접근이 거부됐습니다. 연결을 확인해 주세요.":"Drive 연결을 다시 시도합니다.");return e.status!=403&&e.status!=404;}
-        catch(NotificationDrive.AuthNeeded e){if(current.getAsBoolean())s.status("Google 인증이 필요합니다. 연결 화면에서 확인해 주세요.");return false;}
-        catch(NotificationSyncLogic.Hold e){if(current.getAsBoolean())s.status("폴더 또는 파일이 안전한 조건을 충족하지 않아 보존했습니다.");return false;}
-        catch(SecurityException e){if(current.getAsBoolean())s.status("원본 폴더 읽기 권한을 확인해 주세요.");return false;}
-        catch(Exception e){if(current.getAsBoolean())s.status("연결을 확인한 뒤 다시 시도합니다.");return true;}
+        });
+        return true;
+    }
+    @Override public boolean onStartJob(JobParameters p){
+        Context app=getApplicationContext();
+        NotificationSources s=new NotificationSources(app);
+        if(!s.enabled())return false;
+        Network n=Build.VERSION.SDK_INT>=28?p.getNetwork():null;
+        Ticket t=new Ticket(s,null,p.getJobId()==ONCE,false,n);
+        if(!p.getExtras().containsKey("epoch")||!t.generation.equals(p.getExtras().getString("epoch","")))return false;
+        synchronized(LOCK){if(!t.current(s))return false;QUEUED_JOBS.add(t);}
+        active.put(p,t);
+        QUEUE.execute(()->{
+            boolean retry=run(app,t);
+            main.post(()->{if(active.remove(p)==t&&!t.stopped.get())jobFinished(p,retry);});
+        });
+        return true;
+    }
+    @Override public boolean onStopJob(JobParameters p){
+        Ticket t=active.remove(p);if(t==null)return false;
+        NotificationSources s=new NotificationSources(this);
+        boolean retry=t.current(s);t.stopped.set(true);
+        synchronized(LOCK){QUEUED_JOBS.remove(t);}
+        return retry;
+    }
+    @Override public void onDestroy(){
+        synchronized(LOCK){for(Ticket t:active.values()){t.stopped.set(true);QUEUED_JOBS.remove(t);}}
+        active.clear();super.onDestroy();
+    }
+
+    private static boolean run(Context c,Ticket t){
+        NotificationSources s=new NotificationSources(c);
+        synchronized(LOCK){
+            QUEUED_JOBS.remove(t);
+            if(!t.current(s))return false;
+            if(!t.force&&NotificationSyncPolicy.recentlyFinished(s.pref.getLong("last_finished",0),System.currentTimeMillis()))return false;
+            running=t;
+            s.pref.edit().putLong("last_attempt",System.currentTimeMillis()).apply();
+        }
+        try{return process(c,s,t);}
+        finally{synchronized(LOCK){if(running==t)running=null;}}
+    }
+    private static final class StopPass extends Exception {
+        final boolean retry;
+        StopPass(boolean retry,String message){super(message);this.retry=retry;}
+    }
+    private static StopPass driveError(NotificationDrive.Fault e){
+        if(e.status==403||e.status==404)return new StopPass(false,"Drive 폴더에 접근할 수 없습니다. 폴더 연결을 확인해 주세요.");
+        if(e.status==429)return new StopPass(true,"Drive 요청 한도에 도달했습니다. 다시 시도합니다.");
+        return new StopPass(true,"Drive 응답을 확인하지 못했습니다. 다시 시도합니다.");
+    }
+    private static boolean process(Context c,NotificationSources s,Ticket t){
+        NotificationSyncLogic.Gate gate=()->{if(!t.current(s)||Thread.currentThread().isInterrupted())throw new InterruptedException();};
+        NotificationSyncPolicy.Count count=new NotificationSyncPolicy.Count();
+        long deadline=SystemClock.elapsedRealtime()+BUDGET_MS;
+        try{
+            gate.check();
+            if(!s.grant())throw new StopPass(false,"원본 폴더 읽기 권한을 다시 연결해 주세요.");
+            Network n=t.network==null?validated(c):t.network;
+            if(n==null)throw new StopPass(true,"Android가 인터넷 연결을 확인하지 못했습니다. 연결 후 다시 시도합니다.");
+            String folder=s.dest();
+            NotificationDrive drive=new NotificationDrive(c,gate,n);
+            drive.checkFolder(folder);
+            List<NotificationSyncPolicy.Entry<NotificationSources.Item>> entries=new ArrayList<>();
+            for(NotificationSources.Item i:s.items()){
+                gate.check();
+                entries.add(new NotificationSyncPolicy.Entry<>(i,NotificationSyncLogic.day(i.name),s.unchanged(i),s.auditAge(i),i.time));
+            }
+            count.held=s.duplicateCount;
+            LocalDate today=LocalDate.now();DateTimeFormatter day=DateTimeFormatter.ofPattern("uu-MM-dd",Locale.ROOT);
+            NotificationSyncPolicy.pass(entries,today.format(day),today.minusDays(1).format(day),t.full,gate,
+                    ()->SystemClock.elapsedRealtime()<deadline,e->{
+                NotificationSources.Item i=e.item;
+                try{
+                    byte[] bytes=s.snapshot(i);
+                    drive.checkFolder(folder);
+                    NotificationSyncLogic.Report report=NotificationSyncLogic.syncReport(drive,s,gate,folder,i.name,bytes,i.time);
+                    gate.check();s.mark(i);
+                    return report.uploaded?NotificationSyncPolicy.Visit.UPLOADED:NotificationSyncPolicy.Visit.SAME;
+                }catch(NotificationSyncLogic.Hold ex){
+                    return NotificationSyncPolicy.Visit.HELD;
+                }catch(NotificationDrive.AuthNeeded ex){
+                    throw new StopPass(false,"Google 인증이 필요합니다. 연결 화면에서 확인해 주세요.");
+                }catch(NotificationDrive.Fault ex){
+                    if(ex.status==403||ex.status==404||ex.status==412)return NotificationSyncPolicy.Visit.HELD;
+                    if(ex.status==429)throw driveError(ex);
+                    throw ex;
+                }finally{if(t.current(s))s.audited(i);}
+            },count);
+            String result="업로드 "+count.uploaded+"개 · 일치 확인 "+(count.checked-count.uploaded)+"개";
+            if(count.held>0)result+=" · 보존 "+count.held+"개";
+            if(count.retry||count.remaining)result+=" · 남은 파일 다시 확인";
+            return finish(s,t,count.retry||count.remaining,result,!count.retry&&!count.remaining);
+        }catch(InterruptedException e){return false;}
+        catch(StopPass e){return finish(s,t,e.retry,e.getMessage(),false,count);}
+        catch(NotificationDrive.AuthNeeded e){return finish(s,t,false,"Google 인증이 필요합니다. 연결 화면에서 확인해 주세요.",false,count);}
+        catch(NotificationDrive.Fault e){StopPass failure=driveError(e);return finish(s,t,failure.retry,failure.getMessage(),false,count);}
+        catch(NotificationSyncLogic.Hold e){return finish(s,t,false,"Drive 폴더가 비공개 동기화 조건을 충족하지 않습니다.",false,count);}
+        catch(SecurityException e){return finish(s,t,false,"원본 폴더 읽기 권한을 확인해 주세요.",false,count);}
+        catch(Exception e){return finish(s,t,true,"원본 또는 Drive 응답을 확인하지 못했습니다. 다시 시도합니다.",false,count);}
+    }
+    private static boolean finish(NotificationSources s,Ticket t,boolean retry,String message,boolean completed,NotificationSyncPolicy.Count count){
+        return finish(s,t,retry,(count.checked>0?"업로드 "+count.uploaded+"개 · ":"")+message,completed);
+    }
+    private static boolean finish(NotificationSources s,Ticket t,boolean retry,String message,boolean completed){
+        synchronized(LOCK){
+            if(!t.current(s))return false;
+            long time=System.currentTimeMillis();
+            String when=new java.text.SimpleDateFormat("MM.dd HH:mm:ss",Locale.KOREA).format(new java.util.Date(time));
+            android.content.SharedPreferences.Editor out=s.pref.edit().putBoolean("launch_pending",retry).putString("outcome_v2",when+" · "+message);
+            if(completed)out.putLong("last_finished",time).putString("last_complete_v2",when+" · "+message);
+            out.apply();
+            if(!retry&&visible==t)visible=null; // A later Activity stop must not enqueue a finished request.
+            return retry;
+        }
+    }
+
+    private static String pendingReason(JobScheduler jobs,int id,boolean connected){
+        if(Build.VERSION.SDK_INT>=34)try{
+            int[] reasons=Build.VERSION.SDK_INT>=36?jobs.getPendingJobReasons(id):new int[]{jobs.getPendingJobReason(id)};
+            boolean network=false;
+            for(int reason:reasons)switch(reason){
+                case JobScheduler.PENDING_JOB_REASON_BACKGROUND_RESTRICTION:
+                    return "Android가 이 앱의 백그라운드 실행을 제한하고 있습니다.";
+                case JobScheduler.PENDING_JOB_REASON_APP_STANDBY:
+                case JobScheduler.PENDING_JOB_REASON_QUOTA:
+                case JobScheduler.PENDING_JOB_REASON_CONSTRAINT_DEVICE_IDLE:
+                    return "Android가 백그라운드 실행을 미루고 있습니다.";
+                case JobScheduler.PENDING_JOB_REASON_CONSTRAINT_CONNECTIVITY:network=true;break;
+                default:break;
+            }
+            if(network)return connected?"Android가 예약 실행에 쓸 네트워크를 기다립니다.":"인터넷 연결을 기다립니다.";
+        }catch(RuntimeException ignored){}
+        if(!connected)return "인터넷 연결을 기다립니다.";
+        return id==ONCE?"바로 실행 예약됨 · Android 실행 대기":"자동 동기화 예약됨 · Android 실행 대기";
+    }
+    private static boolean isScheduled(JobScheduler jobs,int id,NotificationSources s){
+        if(jobs==null)return false;
+        try{
+            JobInfo job=jobs.getPendingJob(id);
+            return job!=null&&job.getExtras().containsKey("epoch")
+                    &&s.pref.getString("generation","").equals(job.getExtras().getString("epoch",""));
+        }catch(RuntimeException ignored){return false;}
+    }
+    static String status(Context c,NotificationSources s){
+        if(!s.enabled())return s.status();
+        List<String> lines=new ArrayList<>();
+        synchronized(LOCK){
+            if(running!=null&&running.current(s))lines.add("동기화 중");
+            else if(visible!=null&&visible.current(s)||QUEUED_JOBS.stream().anyMatch(t->t.current(s)))lines.add("동기화 시작 대기");
+        }
+        if(lines.isEmpty()){
+            JobScheduler jobs=scheduler(c);
+            if(isScheduled(jobs,ONCE,s))lines.add(pendingReason(jobs,ONCE,validated(c)!=null));
+            else if(isScheduled(jobs,PERIOD,s))lines.add(pendingReason(jobs,PERIOD,validated(c)!=null));
+            else lines.add("자동 실행 예약을 확인하지 못했습니다.");
+        }
+        String outcome=s.pref.getString("outcome_v2","");
+        String last=s.pref.getString("last_complete_v2","");
+        if(!outcome.isEmpty())lines.add(outcome);
+        if(!last.isEmpty()&&!last.equals(outcome))lines.add("마지막 완료 "+last);
+        if(s.pref.getBoolean("period_error",false)&&!lines.get(0).startsWith("자동 실행 예약을"))lines.add("자동 실행 예약 실패 · 앱을 다시 열어 확인해 주세요.");
+        return String.join("\n",lines);
     }
 }

@@ -75,6 +75,7 @@ public final class MainActivity extends Activity {
     private boolean authBusy;
     private boolean consentPending;
     private String authUiMessage = "";
+    private boolean syncConsent;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -84,6 +85,7 @@ public final class MainActivity extends Activity {
         powerModeStore = new PowerModeStore(this);
         nativeAuth = NativeAuthRuntime.get(this);
         consentPending = savedInstanceState != null && savedInstanceState.getBoolean("google_consent_pending", false);
+        syncConsent = savedInstanceState != null && savedInstanceState.getBoolean("sync_google_consent", false);
         selectedPage = savedInstanceState == null ? 0 : savedInstanceState.getInt("selected_page", 0);
 
         if (stateStore.monitoringEnabled()) {
@@ -100,6 +102,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         foreground = true;
+        if (notificationPanel != null) notificationPanel.foregroundEntered();
         NativeAuthBridge.requestStart(this, "visible");
         if (stateStore != null && stateStore.monitoringEnabled()) {
             AlarmScheduler.scheduleBackup(this);
@@ -114,6 +117,11 @@ public final class MainActivity extends Activity {
         foreground = false;
         handler.removeCallbacks(refreshRunnable);
         super.onPause();
+    }
+
+    @Override protected void onStop() {
+        if (notificationPanel != null) notificationPanel.foregroundExited();
+        super.onStop();
     }
 
     private WatchdogUi ui;
@@ -367,14 +375,19 @@ public final class MainActivity extends Activity {
             authBusy = false;
             if (isFinishing() || isDestroyed()) return;
             if (failure != null || result == null) authUiMessage = "Google 인증에 연결하지 못했습니다. 잠시 후 다시 확인하세요.";
-            else if (result.ok()) authUiMessage = "Google 인증을 확인했습니다.";
+            else if (result.ok()) {
+                authUiMessage = "Google 인증을 확인했습니다.";
+                if (!enableTermuxBridge && notificationPanel != null) notificationPanel.authorizationSucceeded();
+            }
             else if (result.code.equals("AUTH_REAUTH_REQUIRED") && result.resolution instanceof PendingIntent && foreground) {
                 try {
                     consentPending = true;
+                    syncConsent = !enableTermuxBridge;
                     startIntentSenderForResult(((PendingIntent) result.resolution).getIntentSender(), REQUEST_GOOGLE_AUTH, null, 0, 0, 0);
                     authUiMessage = "Google 승인 화면에서 확인해 주세요.";
                 } catch (IntentSender.SendIntentException | RuntimeException ignored) {
                     consentPending = false;
+                    syncConsent = false;
                     authUiMessage = "Google 승인 화면을 열지 못했습니다. 다시 눌러 주세요.";
                 }
             } else if (result.code.equals("AUTH_NOT_CONFIGURED")) authUiMessage = "Google Cloud의 앱 패키지와 서명 등록을 확인해야 합니다.";
@@ -389,6 +402,8 @@ public final class MainActivity extends Activity {
         if(requestCode==NotificationSyncPanel.PICK){if(resultCode==RESULT_OK && notificationPanel!=null) notificationPanel.picked(data);return;}
         if (requestCode != REQUEST_GOOGLE_AUTH || !consentPending) return;
         consentPending = false;
+        boolean finishSyncConsent = syncConsent;
+        syncConsent = false;
         nativeAuth.auth.invalidate();
         if (resultCode != RESULT_OK || data == null || !nativeAuth.google.resolutionResult(data).ok()) {
             authUiMessage = "Google 인증이 완료되지 않았습니다. 권한을 확인하고 다시 시도하세요.";
@@ -400,13 +415,16 @@ public final class MainActivity extends Activity {
         nativeAuth.auth.request(null).whenComplete((result, failure) -> runOnUiThread(() -> {
             authBusy = false;
             if (isFinishing() || isDestroyed()) return;
-            authUiMessage = failure == null && result != null && result.ok() ? "Google 인증을 확인했습니다." : "Google 인증을 다시 확인해야 합니다.";
+            boolean ok = failure == null && result != null && result.ok();
+            authUiMessage = ok ? "Google 인증을 확인했습니다." : "Google 인증을 다시 확인해야 합니다.";
+            if (ok && finishSyncConsent && notificationPanel != null) notificationPanel.authorizationSucceeded();
             refreshStatus();
         }));
     }
 
     @Override protected void onSaveInstanceState(Bundle outState) {
         outState.putBoolean("google_consent_pending", consentPending);
+        outState.putBoolean("sync_google_consent", syncConsent);
         outState.putInt("selected_page", ui == null ? selectedPage : ui.selectedPage());
         super.onSaveInstanceState(outState);
     }

@@ -45,12 +45,16 @@ final class NotificationSources implements NotificationSyncLogic.Ledger {
     }
     private Item stat(Uri u)throws IOException{try(Cursor c=res.query(u,COLS,null,null,null)){if(c==null||!c.moveToFirst())throw new IOException("source");return from(c);}}
     private static boolean same(Item a,Item b){return a.name.equals(b.name)&&a.id.equals(b.id)&&a.time==b.time&&a.size==b.size;}
+    static final class Busy extends IOException {Busy(){super("source-writing");}}
     byte[] snapshot(Item i)throws Exception{
-        if(i.size<=0||i.size>NotificationSyncLogic.LIMIT||i.time<=0||i.time>System.currentTimeMillis()-3000)throw new NotificationSyncLogic.Hold("source");
-        Uri u=DocumentsContract.buildDocumentUriUsingTree(Uri.parse(tree()),i.id);if(!same(i,stat(u)))throw new NotificationSyncLogic.Hold("source");
+        long now=System.currentTimeMillis();
+        if(i.size<0||i.size>NotificationSyncLogic.LIMIT||i.time<=0||i.time>now+30_000L)throw new NotificationSyncLogic.Hold("source");
+        if(i.time>now-3000)throw new Busy();
+        if(i.size==0)throw new NotificationSyncLogic.Hold("empty");
+        Uri u=DocumentsContract.buildDocumentUriUsingTree(Uri.parse(tree()),i.id);if(!same(i,stat(u)))throw new Busy();
         byte[] a,b;try(InputStream s=res.openInputStream(u)){a=NotificationDrive.readBound(s,NotificationSyncLogic.LIMIT);}
         try(InputStream s=res.openInputStream(u)){b=NotificationDrive.readBound(s,NotificationSyncLogic.LIMIT);}
-        if(i.size!=a.length||!same(i,stat(u))||!Arrays.equals(a,b))throw new NotificationSyncLogic.Hold("source");
+        if(i.size!=a.length||!same(i,stat(u))||!Arrays.equals(a,b))throw new Busy();
         return a;
     }
 }

@@ -3,6 +3,9 @@ package com.shaterguy.termuxwatchdog;
 import android.app.*;
 import android.content.*;
 import android.net.Uri;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.provider.DocumentsContract;
 import android.widget.*;
 import java.util.concurrent.Executors;
@@ -12,7 +15,9 @@ final class NotificationSyncPanel {
     static final int PICK=41314;
     private static final ExecutorService io=Executors.newSingleThreadExecutor();
     private final MainActivity a;private final NotificationSources s;private final TextView status;private final Switch toggle;
-    private final Button pick,dest,now;private boolean changing,validating;
+    private final Button pick,dest,now;
+    private boolean changing,validating,visible,connected;
+    private ConnectivityManager.NetworkCallback callback;
     NotificationSyncPanel(MainActivity a,WatchdogUi ui,LinearLayout page){
         this.a=a;s=new NotificationSources(a);LinearLayout card=ui.card(page,"알림 파일 동기화","선택한 폴더의 날짜별 알림 기록을 내 비공개 Google Drive 폴더에 백업합니다.");
         ui.note(card,"원본은 보통 내장 저장공간 → Documents → NotificationLog에 있습니다. 다른 파일은 보내지 않습니다. 자동복구를 중지해도 이 설정은 유지됩니다.");
@@ -21,14 +26,50 @@ final class NotificationSyncPanel {
         pick=ui.button(card,"원본 폴더 선택",false,this::pick);
         ui.button(card,"동기화용 Google 인증 확인",false,()->new AlertDialog.Builder(a).setTitle("알림 기록 동기화 인증").setMessage("이 앱의 기존 Google Drive 권한을 확인합니다. 승인이 필요한 경우에만 Google 화면을 엽니다. Termux 인증 전달이나 자동복구 설정은 바뀌지 않습니다.").setNegativeButton("취소",null).setPositiveButton("확인",(dialog,which)->a.authorizeNotificationSyncFromUi()).show());
         dest=ui.button(card,"Drive 폴더 연결",false,this::dest);
-        now=ui.button(card,"지금 동기화",false,()->{if(s.enabled()&&NotificationSyncJob.arm(a,true))s.status("동기화를 요청했습니다.");refresh();});
+        now=ui.button(card,"지금 동기화",false,()->{NotificationSyncJob.request(a,this);refresh();});
         toggle.setOnCheckedChangeListener((v,yes)->{if(changing)return;
             if(yes&&(!s.grant()||!NotificationDrive.legalId(s.dest()))){s.status("먼저 원본 폴더와 비공개 Drive 폴더를 연결해 주세요.");refresh();return;}
-            NotificationSyncJob.enabled(a,yes);refresh();
-        });if(s.enabled())NotificationSyncJob.arm(a,false);refresh();
+            NotificationSyncJob.setEnabled(a,this,yes);refresh();
+        });refresh();
+    }
+    void foregroundEntered(){
+        if(!visible){
+            visible=true;connected=false;
+            ConnectivityManager m=NotificationSyncJob.connectivity(a);
+            if(m!=null){
+                callback=new ConnectivityManager.NetworkCallback(){
+                    @Override public void onCapabilitiesChanged(Network n,NetworkCapabilities caps){
+                        boolean next=NotificationSyncJob.verifiedNetwork(caps);
+                        a.runOnUiThread(()->{
+                            if(callback!=this||!visible)return;
+                            boolean recovered=next&&!connected;connected=next;
+                            if(recovered)NotificationSyncJob.foregroundEntered(a,NotificationSyncPanel.this);
+                            refresh();
+                        });
+                    }
+                    @Override public void onLost(Network n){
+                        a.runOnUiThread(()->{if(callback==this&&visible){connected=false;refresh();}});
+                    }
+                };
+                try{m.registerDefaultNetworkCallback(callback);}catch(RuntimeException ex){callback=null;}
+            }
+        }
+        NotificationSyncJob.foregroundEntered(a,this);refresh();
+    }
+    void foregroundExited(){
+        visible=false;
+        ConnectivityManager.NetworkCallback old=callback;callback=null;
+        ConnectivityManager m=NotificationSyncJob.connectivity(a);
+        if(old!=null&&m!=null)try{m.unregisterNetworkCallback(old);}catch(RuntimeException ignored){}
+        NotificationSyncJob.foregroundExited(a,this);
+    }
+    void authorizationSucceeded(){
+        if(!s.enabled())return;
+        if(visible)NotificationSyncJob.request(a,this);
+        else s.pref.edit().putBoolean("launch_pending",true).apply();
     }
     void refresh(){changing=true;toggle.setChecked(s.enabled());changing=false;toggle.setEnabled(!validating);pick.setEnabled(!s.enabled()&&!validating);dest.setEnabled(!s.enabled()&&!validating);now.setEnabled(s.enabled());
-        status.setText((s.grant()?"원본 연결됨":"원본 미연결")+" · "+(s.dest().isEmpty()?"Drive 미연결":"Drive 연결됨")+"\n"+s.status());}
+        status.setText((s.grant()?"원본 연결됨":"원본 미연결")+" · "+(s.dest().isEmpty()?"Drive 미연결":"Drive 연결됨")+"\n"+NotificationSyncJob.status(a,s));}
     private void pick(){Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         i.putExtra(DocumentsContract.EXTRA_INITIAL_URI,DocumentsContract.buildDocumentUri("com.android.externalstorage.documents","primary:Documents/NotificationLog"));
         a.startActivityForResult(i,PICK);}
