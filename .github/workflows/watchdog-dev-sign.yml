@@ -3,10 +3,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Build and smoke only, or sign DEV using the registered key
+        description: Smoke, verify registered signing without publishing, or stage a signed DEV APK
         type: choice
         default: smoke
-        options: [smoke, sign-dev]
+        options: [smoke, sign-check, sign-dev]
       dev_tag:
         description: Existing GitHub DEV tag
         type: string
@@ -154,8 +154,9 @@ jobs:
           printf 'SIGNING_SMOKE=PASS; valid fixture signature verified; wrong DEV certificate rejected\n'
       - name: Sign DEV only with the registered certificate
         id: sign
-        if: ${{ inputs.mode == 'sign-dev' }}
+        if: ${{ inputs.mode == 'sign-dev' || inputs.mode == 'sign-check' }}
         env:
+          SIGNING_MODE: ${{ inputs.mode }}
           UNSIGNED_SHA: ${{ steps.build.outputs.unsigned_sha }}
           WATCHDOG_DEV_KEYSTORE_B64: ${{ secrets.WATCHDOG_DEV_KEYSTORE_B64 }}
           WATCHDOG_DEV_KEYSTORE_PASSWORD: ${{ secrets.WATCHDOG_DEV_KEYSTORE_PASSWORD }}
@@ -201,10 +202,27 @@ jobs:
           ver="$(cut -c2- <<< "$DEV_TAG")"
           badging="$("$tools/aapt" dump badging "$d/signed.apk")"
           [[ "$badging" == "package: name='$PACKAGE' versionCode='$DEV_CODE' versionName='$ver'"* ]]
-          signed="$RUNNER_TEMP/Termux-Watchdog-$ver.apk"
-          install -m 0644 "$d/signed.apk" "$signed"
-          printf 'path=%s\n' "$signed" >> "$GITHUB_OUTPUT"
-          printf 'DEV_SIGNED_SHA256=%s\nDEV_CERT_SHA256=%s\n' "$(sha256sum "$signed" | cut -d' ' -f1)" "$got"
+          python3 - "$apk" "$d/signed.apk" <<'PY'
+          import hashlib, sys, zipfile
+          def payload(path):
+              with zipfile.ZipFile(path) as z:
+                  names = z.namelist()
+                  if len(names) != len(set(names)):
+                      raise RuntimeError('Duplicate APK ZIP entries')
+                  return {name: hashlib.file_digest(z.open(name), 'sha256').hexdigest() for name in names}
+          if payload(sys.argv[1]) != payload(sys.argv[2]):
+              raise RuntimeError('Signing changed APK entry payloads')
+          print('DEV_SIGNED_PAYLOAD_MATCH=PASS')
+          PY
+          printf 'DEV_SIGNED_SHA256=%s\nDEV_CERT_SHA256=%s\n' "$(sha256sum "$d/signed.apk" | cut -d' ' -f1)" "$got"
+          if [[ "$SIGNING_MODE" == sign-check ]]; then
+            printf 'SIGN_CHECK=PASS; APK retained only in runner temp until cleanup\n'
+          else
+            test "$SIGNING_MODE" = sign-dev
+            signed="$RUNNER_TEMP/Termux-Watchdog-$ver.apk"
+            install -m 0644 "$d/signed.apk" "$signed"
+            printf 'path=%s\n' "$signed" >> "$GITHUB_OUTPUT"
+          fi
       - name: Stage verified signed DEV APK
         if: ${{ inputs.mode == 'sign-dev' && steps.sign.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -213,3 +231,4 @@ jobs:
           path: ${{ steps.sign.outputs.path }}
           if-no-files-found: error
           retention-days: 3
+
