@@ -66,6 +66,8 @@ jobs:
           printf 'DEV_SOURCE=%s\nDEV_TREE=%s\n' "$SOURCE_SHA" "$SOURCE_TREE"
           jdk="$(realpath "$JAVA_HOME_21_X64")"
           sdk="$(realpath "$ANDROID_HOME")"
+          public_ca="$(realpath -e "$jdk/lib/security/cacerts")"
+          test -r "$public_ca"
           "$jdk/bin/java" -version
           test -r "$sdk/platforms/android-36/android.jar"
           test -x "$sdk/build-tools/36.0.0/aapt"
@@ -84,6 +86,8 @@ jobs:
             --mount "type=bind,src=$in,dst=/input,readonly" \
             --mount "type=bind,src=$out,dst=/output" \
             --mount "type=bind,src=$jdk,dst=/jdk,readonly" \
+            --mount "type=bind,src=$public_ca,dst=/trust/cacerts,readonly" \
+            --env JAVA_TOOL_OPTIONS=-Djavax.net.ssl.trustStore=/trust/cacerts \
             --mount "type=bind,src=$sdk,dst=/sdk,readonly" \
             --mount "type=bind,src=$RUNNER_TEMP/gradle-9.9.3,dst=/gradle,readonly" \
             --env JAVA_HOME=/jdk --env ANDROID_HOME=/sdk --env HOME=/work \
