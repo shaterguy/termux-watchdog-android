@@ -126,6 +126,7 @@ public final class MainActivity extends Activity {
 
     private WatchdogUi ui;
     private NotificationSyncPanel notificationPanel;
+    private NewFilePanel newFilePanel;
     private int selectedPage;
 
     private View buildContent() {
@@ -188,6 +189,7 @@ public final class MainActivity extends Activity {
         });
 
         notificationPanel = new NotificationSyncPanel(this,ui,connection);
+        newFilePanel = new NewFilePanel(this,ui,connection);
         LinearLayout alarm = ui.card(connection, "자동 재기동 권한", "장애가 발생했을 때 감시를 다시 시작하는 데 사용합니다");
         backupAlarmValue = ui.value(alarm, "알람 및 리마인더");
         backupAlarmButton = ui.button(alarm, "알람 및 리마인더 설정", false, this::openExactAlarmSettingsIfNeeded);
@@ -250,6 +252,7 @@ public final class MainActivity extends Activity {
         }
 
         if (notificationPanel != null) notificationPanel.refresh();
+        if (newFilePanel != null) newFilePanel.refresh();
         boolean enabled = stateStore.monitoringEnabled();
         boolean powerBlocked = powerModeStore.policy().blocksRecovery();
         boolean running = WatchdogService.isRunningInProcess();
@@ -399,6 +402,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if(requestCode==NewFilePanel.PICK){if(resultCode==RESULT_OK && newFilePanel!=null)newFilePanel.picked(data);return;}
         if(requestCode==NotificationSyncPanel.PICK){if(resultCode==RESULT_OK && notificationPanel!=null) notificationPanel.picked(data);return;}
         if (requestCode != REQUEST_GOOGLE_AUTH || !consentPending) return;
         consentPending = false;

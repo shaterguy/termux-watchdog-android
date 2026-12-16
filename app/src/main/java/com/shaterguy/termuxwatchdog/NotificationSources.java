@@ -17,7 +17,7 @@ final class NotificationSources implements NotificationSyncLogic.Ledger {
         String name=DocumentsContract.getTreeDocumentId(u);if(!name.matches("^[^:]+:[^/]+/.+$"))throw new IOException("folder");
         String old=tree();res.takePersistableUriPermission(u,Intent.FLAG_GRANT_READ_URI_PERMISSION);
         if(!pref.edit().putString("tree",u.toString()).commit())throw new IOException("prefs");
-        if(!old.isEmpty()&&!old.equals(u.toString())){try{res.releasePersistableUriPermission(Uri.parse(old),Intent.FLAG_GRANT_READ_URI_PERMISSION);}catch(SecurityException ignore){}}
+        if(!old.isEmpty()&&!old.equals(u.toString())&&!old.equals(NewFileJob.settings(app).getString("tree",""))){try{res.releasePersistableUriPermission(Uri.parse(old),Intent.FLAG_GRANT_READ_URI_PERMISSION);}catch(SecurityException ignore){}}
     }
     void status(String s){pref.edit().putString("status",s).apply();}
     String status(){return pref.getString("status","아직 실행하지 않았습니다.");}

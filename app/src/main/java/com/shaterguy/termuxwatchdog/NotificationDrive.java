@@ -11,6 +11,60 @@ import org.json.*;
 import javax.net.ssl.HttpsURLConnection;
 
 final class NotificationDrive implements NotificationSyncLogic.Port {
+    // A reserved Drive ID survives timeouts, so a retry cannot create a second copy.
+    void writableFolder(String folder) throws Exception {
+        JSONObject f=rawMeta(folder).json();
+        if(f.optBoolean("trashed") || !"application/vnd.google-apps.folder".equals(f.optString("mimeType"))
+                || !f.getJSONObject("capabilities").optBoolean("canAddChildren")) throw new IOException("folder");
+    }
+
+    void uploadNew(String file,String parent,String name,String mime,android.net.Uri source,long size) throws Exception {
+        String boundary="watchdog"+UUID.randomUUID();
+        JSONObject meta=new JSONObject().put("id",id(file)).put("name",name)
+                .put("parents",new JSONArray().put(id(parent))).put("mimeType",mime);
+        byte[] prefix=("--"+boundary+"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"+meta+
+                "\r\n--"+boundary+"\r\nContent-Type: application/octet-stream\r\n\r\n").getBytes(StandardCharsets.UTF_8);
+        byte[] suffix=("\r\n--"+boundary+"--\r\n").getBytes(StandardCharsets.UTF_8);
+        gate.check();
+        if(token==null)token=access(null);
+        URL url=new URL(UP+"files?uploadType=multipart&supportsAllDrives=true&fields=id");
+        HttpsURLConnection c=(HttpsURLConnection)(network==null?url.openConnection():network.openConnection(url));
+        try {
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(60000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Authorization","Bearer "+token);
+            c.setRequestProperty("Content-Type","multipart/related; boundary="+boundary);
+            if(size>=0)c.setFixedLengthStreamingMode(size+prefix.length+suffix.length);
+            else c.setChunkedStreamingMode(65536);
+            try(InputStream in=app.getContentResolver().openInputStream(source)){
+                if(in==null)throw new IOException("source");
+                try(OutputStream out=c.getOutputStream()){
+                    out.write(prefix);
+                    byte[] buffer=new byte[65536];
+                    for(int n;(n=in.read(buffer))!=-1;){
+                        gate.check();
+                        out.write(buffer,0,n);
+                    }
+                    gate.check();
+                    out.write(suffix);
+                }
+            }
+            int code=c.getResponseCode();
+            if(code==409){
+                JSONObject existing=rawMeta(file).json();
+                if(!existing.optBoolean("trashed") && name.equals(existing.optString("name"))
+                        && parent.equals(existing.getJSONArray("parents").optString(0))) return;
+            }
+            if(code==401){token=access(token);throw new AuthNeeded();}
+            if(code<200||code>=300)throw new Fault(code);
+            try(InputStream in=c.getInputStream()){
+                if(!file.equals(new Reply(readBound(in,8192),null).json().getString("id")))throw new IOException("id");
+            }
+        } finally { c.disconnect(); }
+    }
     private static final String API="https://www.googleapis.com/drive/v3/", UP="https://www.googleapis.com/upload/drive/v3/";
     private static final String F="id,name,mimeType,parents,ownedByMe,shared,trashed,size,md5Checksum,sha256Checksum,version,modifiedTime,capabilities(canEdit,canAddChildren)";
     private final Context app; private final NotificationSyncLogic.Gate gate; private final Network network; private String token;

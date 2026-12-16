@@ -40,6 +40,7 @@
             android:exported="true" />
 
         <service android:name=".NotificationSyncJob" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service android:name=".NewFileJob" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <service
             android:name=".WatchdogService"
