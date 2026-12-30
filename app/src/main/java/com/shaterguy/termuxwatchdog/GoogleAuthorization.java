@@ -20,7 +20,7 @@ final class GoogleAuthorization implements AuthCoordinator.Provider {
     private final AuthorizationRequest request;
     GoogleAuthorization(Context context) {
         client = Identity.getAuthorizationClient(context.getApplicationContext());
-        request = AuthorizationRequest.builder().setRequestedScopes(
+        request = AuthorizationRequest.builder().setOptOutIncludingGrantedScopes(true).setRequestedScopes(
                 Collections.singletonList(new Scope(DRIVE_SCOPE))).build();
     }
     @Override public CompletableFuture<AuthCoordinator.Result> authorize() {
@@ -47,7 +47,9 @@ final class GoogleAuthorization implements AuthCoordinator.Provider {
     private AuthCoordinator.Result convert(AuthorizationResult result) {
         if (result == null) return AuthCoordinator.Result.error("AUTH_UNAVAILABLE");
         if (result.hasResolution()) return AuthCoordinator.Result.resolution(result.getPendingIntent());
-        if (result.getGrantedScopes() == null || !result.getGrantedScopes().contains(DRIVE_SCOPE)) {
+        if (result.getGrantedScopes() == null || !result.getGrantedScopes().contains(DRIVE_SCOPE)
+                || result.getGrantedScopes().contains(YouTubeAccess.UPLOAD)
+                || result.getGrantedScopes().contains(YouTubeAccess.MANAGE)) {
             return AuthCoordinator.Result.error("AUTH_REAUTH_REQUIRED");
         }
         return AuthCoordinator.Result.token(result.getAccessToken());

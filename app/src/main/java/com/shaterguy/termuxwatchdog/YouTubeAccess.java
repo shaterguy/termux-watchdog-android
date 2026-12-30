@@ -23,13 +23,15 @@ final class YouTubeAccess {
     static final String MANAGE="https://www.googleapis.com/auth/youtube.force-ssl";
     private static final String CHANNEL="b4496366228c352386dce67c8c2c7c077038f170fd5b0b98b09c59692788c8f8";
 
+    private static volatile boolean saveFailed;
     static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences("youtube_link",Context.MODE_PRIVATE);
     }
     static boolean save(Context c,String name,String title) {
         synchronized(NativeAuthBridge.deliveryLock()) {
             NativeAuthBridge.deliveryLock().revoke();
-            return prefs(c).edit().putString("account",name).putString("title",title).commit();
+            saveFailed=!prefs(c).edit().putString("account",name).putString("title",title).commit();
+            return !saveFailed;
         }
     }
     static AuthorizationRequest scopes(String name) {
@@ -88,9 +90,11 @@ final class YouTubeAccess {
         CompletableFuture<AuthCoordinator.Result> out=new CompletableFuture<>();
         AuthCoordinator.Result denied=AuthCoordinator.Result.error("AUTH_REAUTH_REQUIRED");
         String name=prefs(c).getString("account","");
-        if(name.isEmpty()) return CompletableFuture.completedFuture(denied);
+        if(saveFailed || name.isEmpty()) return CompletableFuture.completedFuture(denied);
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(()->out.complete(AuthCoordinator.Result.error("AUTH_TIMEOUT")),7500);
         try {
             Identity.getAuthorizationClient(c.getApplicationContext()).authorize(scopes(name)).addOnCompleteListener(t->{
+                if(out.isDone()) return;
                 String token=t.isSuccessful()?credential(t.getResult()):null;
                 if(token==null) { out.complete(denied); return; }
                 CompletableFuture.supplyAsync(()->verify(token)).whenComplete((check,e)->
