@@ -34,13 +34,37 @@ final class GoogleAuthorization implements AuthCoordinator.Provider {
                 Collections.singletonList(new Scope(DRIVE_SCOPE))).build();
     }
     @Override public CompletableFuture<AuthCoordinator.Result> authorize() {
+        return attempt(account(), true);
+    }
+    private CompletableFuture<AuthCoordinator.Result> attempt(String selected, boolean first) {
+        if (selected.isEmpty() || !selected.equals(account()))
+            return CompletableFuture.completedFuture(AuthCoordinator.Result.reauth("Drive 메인 계정을 선택해 주세요."));
         CompletableFuture<AuthCoordinator.Result> future = new CompletableFuture<>();
-        String selected=account();
-        if(selected.isEmpty()) return CompletableFuture.completedFuture(AuthCoordinator.Result.error("AUTH_REAUTH_REQUIRED"));
         client.authorize(request(selected)).addOnCompleteListener(task -> {
-            if (!selected.equals(account())) future.complete(AuthCoordinator.Result.error("AUTH_REAUTH_REQUIRED"));
-            else if (task.isSuccessful()) future.complete(convert(task.getResult()));
-            else future.complete(AuthCoordinator.Result.error(code(task.getException())));
+            if (!selected.equals(account())) {
+                future.complete(AuthCoordinator.Result.reauth("Drive 계정이 변경되어 이전 요청을 중단했습니다."));
+                return;
+            }
+            if (task.isCanceled()) {
+                future.complete(AuthCoordinator.Result.reauth("Google에서 Drive 인증을 취소했습니다."));
+                return;
+            }
+            if (!task.isSuccessful()) {
+                Exception failure = task.getException();
+                if (failure instanceof ApiException && ((ApiException) failure).getStatusCode() == CommonStatusCodes.SIGN_IN_REQUIRED)
+                    future.complete(AuthCoordinator.Result.reauth("선택한 Drive 계정에 다시 로그인해야 합니다. 기기의 Google 계정 상태를 확인해 주세요."));
+                else if ("AUTH_REAUTH_REQUIRED".equals(code(failure)))
+                    future.complete(AuthCoordinator.Result.reauth("Google에서 Drive 인증 요청을 취소했습니다."));
+                else future.complete(AuthCoordinator.Result.error(code(failure)));
+                return;
+            }
+            AuthorizationResult raw = task.getResult();
+            AuthCoordinator.Result checked = convert(raw);
+            if (first && raw != null && !raw.hasResolution() && checked.detail != null
+                    && AuthProtocol.validToken(raw.getAccessToken())) {
+                clear(raw.getAccessToken()).thenCompose(v -> attempt(selected, false))
+                    .whenComplete((retry, error) -> future.complete(error == null ? retry : checked));
+            } else future.complete(checked);
         });
         return future;
     }
@@ -60,11 +84,8 @@ final class GoogleAuthorization implements AuthCoordinator.Provider {
     private AuthCoordinator.Result convert(AuthorizationResult result) {
         if (result == null) return AuthCoordinator.Result.error("AUTH_UNAVAILABLE");
         if (result.hasResolution()) return AuthCoordinator.Result.resolution(result.getPendingIntent());
-        if (result.getGrantedScopes() == null || !result.getGrantedScopes().contains(DRIVE_SCOPE)
-                || result.getGrantedScopes().contains(YouTubeAccess.UPLOAD)
-                || result.getGrantedScopes().contains(YouTubeAccess.MANAGE) || result.getGrantedScopes().contains(YouTubeAccess.READ) || result.getGrantedScopes().contains(YouTubeAccess.ANALYTICS)) {
-            return AuthCoordinator.Result.error("AUTH_REAUTH_REQUIRED");
-        }
+        String issue = DriveGrant.issue(result.getGrantedScopes());
+        if (issue != null) return AuthCoordinator.Result.reauth(issue);
         return AuthCoordinator.Result.token(result.getAccessToken());
     }
     private String code(Exception failure) {

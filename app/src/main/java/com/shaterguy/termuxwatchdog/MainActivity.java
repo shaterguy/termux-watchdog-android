@@ -74,6 +74,7 @@ public final class MainActivity extends Activity {
     private boolean foreground;
     private static final int DRIVE_PICK=41231;
     private boolean drivePending;
+    private Boolean deferredDriveRequest;
     private void pickDrive() {
         try {
             startActivityForResult(android.accounts.AccountManager.newChooseAccountIntent(null,null,
@@ -115,6 +116,11 @@ public final class MainActivity extends Activity {
         super.onResume();
         foreground = true;
         if(drivePending) { drivePending=false; authorizeFromUi(); }
+        else if (deferredDriveRequest != null) {
+            boolean bridge = deferredDriveRequest;
+            deferredDriveRequest = null;
+            authorizeFromUi(bridge);
+        }
         if (notificationPanel != null) notificationPanel.foregroundEntered();
         NativeAuthBridge.requestStart(this, "visible");
         if (stateStore != null && stateStore.monitoringEnabled()) {
@@ -337,7 +343,7 @@ public final class MainActivity extends Activity {
         String nativeStatus;
         switch (nativeAuth.auth.state()) {
             case "ready": nativeStatus = "최근 Google 인증 요청 성공"; break;
-            case "reauth_required": nativeStatus = "Google 재인증 필요 · 아래 버튼에서 확인"; break;
+            case "reauth_required": nativeStatus = "Drive 재인증 필요"; break;
             case "not_configured": nativeStatus = "Google 앱 인증 설정 확인 필요"; break;
             case "unavailable": nativeStatus = "Google 인증 연결 확인 필요"; break;
             default: nativeStatus = "Google 인증은 요청 시 확인합니다.";
@@ -409,7 +415,11 @@ public final class MainActivity extends Activity {
                     authUiMessage = "Google 승인 화면을 열지 못했습니다. 다시 눌러 주세요.";
                 }
             } else if (result.code.equals("AUTH_NOT_CONFIGURED")) authUiMessage = "Google Cloud의 앱 패키지와 서명 등록을 확인해야 합니다.";
-            else if (result.code.equals("AUTH_REAUTH_REQUIRED")) authUiMessage = "앱에서 Google 인증 버튼을 눌러 권한을 확인해 주세요.";
+            else if (result.resolution instanceof PendingIntent && !foreground) {
+                deferredDriveRequest = enableTermuxBridge;
+                authUiMessage = "앱으로 돌아오면 Google 승인 화면을 엽니다.";
+            } else if (result.code.equals("AUTH_REAUTH_REQUIRED"))
+                authUiMessage = result.detail != null ? result.detail : "Drive 계정 확인이 중단되었습니다. ‘Drive 메인 계정 선택’에서 계정을 확인해 주세요.";
             else authUiMessage = "Google 인증에 연결하지 못했습니다. 잠시 후 다시 확인하세요.";
             refreshStatus();
         }));
@@ -418,7 +428,11 @@ public final class MainActivity extends Activity {
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if(requestCode==DRIVE_PICK) {
-            if(resultCode!=RESULT_OK || data==null) return;
+            if(resultCode!=RESULT_OK || data==null) {
+                authUiMessage="Drive 계정 선택을 취소했습니다.";
+                refreshStatus();
+                return;
+            }
             String name=data.getStringExtra(android.accounts.AccountManager.KEY_ACCOUNT_NAME);
             synchronized(NativeAuthBridge.deliveryLock()) {
                 NativeAuthBridge.deliveryLock().revoke();
@@ -437,7 +451,8 @@ public final class MainActivity extends Activity {
         boolean finishSyncConsent = syncConsent;
         syncConsent = false;
         nativeAuth.auth.invalidate();
-        if (resultCode != RESULT_OK || data == null || !nativeAuth.google.resolutionResult(data).ok()) {
+        AuthCoordinator.Result grant = resultCode == RESULT_OK && data != null ? nativeAuth.google.resolutionResult(data) : null;
+        if (grant == null || (!grant.ok() && grant.detail == null)) {
             authUiMessage = "Google 인증이 완료되지 않았습니다. 권한을 확인하고 다시 시도하세요.";
             refreshStatus();
             return;
@@ -448,7 +463,8 @@ public final class MainActivity extends Activity {
             authBusy = false;
             if (isFinishing() || isDestroyed()) return;
             boolean ok = failure == null && result != null && result.ok();
-            authUiMessage = ok ? "Google 인증을 확인했습니다." : "Google 인증을 다시 확인해야 합니다.";
+            authUiMessage = ok ? "Google 인증을 확인했습니다." :
+                    result != null && result.detail != null ? result.detail : "Drive 권한을 다시 확인하지 못했습니다. ‘Drive 메인 계정 선택’에서 계정을 확인해 주세요.";
             if (ok && finishSyncConsent && notificationPanel != null) notificationPanel.authorizationSucceeded();
             refreshStatus();
         }));

@@ -16,7 +16,10 @@ final class AuthCoordinator {
         final String token;
         final String code;
         final Object resolution;
-        private Result(String token, String code, Object resolution) { this.token = token; this.code = code; this.resolution = resolution; }
+        final String detail; // UI only. Never sent over Binder.
+        static Result reauth(String detail) { return new Result(null, "AUTH_REAUTH_REQUIRED", null, detail); }
+        private Result(String token, String code, Object resolution) { this(token, code, resolution, null); }
+        private Result(String token, String code, Object resolution, String detail) { this.detail = detail; this.token = token; this.code = code; this.resolution = resolution; }
         static Result token(String token) { return AuthProtocol.validToken(token) ? new Result(token, "", null) : error("AUTH_UNAVAILABLE"); }
         static Result error(String code) { return new Result(null, AuthProtocol.safeError(code), null); }
         static Result resolution(Object pendingIntent) { return new Result(null, "AUTH_REAUTH_REQUIRED", pendingIntent); }
