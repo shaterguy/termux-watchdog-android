@@ -95,6 +95,7 @@ public final class MainActivity extends Activity {
         }
 
         setContentView(buildContent());
+        youtube.restore(savedInstanceState);
         refreshStatus();
     }
 
@@ -125,6 +126,7 @@ public final class MainActivity extends Activity {
     }
 
     private WatchdogUi ui;
+    private YouTubePanel youtube;
     private NotificationSyncPanel notificationPanel;
     private NewFilePanel newFilePanel;
     private int selectedPage;
@@ -188,6 +190,7 @@ public final class MainActivity extends Activity {
             refreshStatus();
         });
 
+        youtube = new YouTubePanel(this,ui,connection);
         notificationPanel = new NotificationSyncPanel(this,ui,connection);
         newFilePanel = new NewFilePanel(this,ui,connection);
         LinearLayout alarm = ui.card(connection, "자동 재기동 권한", "장애가 발생했을 때 감시를 다시 시작하는 데 사용합니다");
@@ -402,6 +405,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if(youtube!=null && youtube.result(requestCode,resultCode,data)) return;
         if(requestCode==NewFilePanel.PICK){if(resultCode==RESULT_OK && newFilePanel!=null)newFilePanel.picked(data);return;}
         if(requestCode==NotificationSyncPanel.PICK){if(resultCode==RESULT_OK && notificationPanel!=null) notificationPanel.picked(data);return;}
         if (requestCode != REQUEST_GOOGLE_AUTH || !consentPending) return;
@@ -430,6 +434,7 @@ public final class MainActivity extends Activity {
         outState.putBoolean("google_consent_pending", consentPending);
         outState.putBoolean("sync_google_consent", syncConsent);
         outState.putInt("selected_page", ui == null ? selectedPage : ui.selectedPage());
+        if(youtube!=null) youtube.save(outState);
         super.onSaveInstanceState(outState);
     }
 

@@ -55,11 +55,14 @@ final class NativeAuthBridge {
         Admission(long epoch,CompletableFuture<AuthCoordinator.Result> operation) { this.epoch=epoch; this.operation=operation; }
     }
     static Admission request(Context context,String rejectedToken,long latestStartNanos) {
+        return request(context,rejectedToken,latestStartNanos,false);
+    }
+    static Admission request(Context context,String rejectedToken,long latestStartNanos,boolean youtube) {
         synchronized(delivery) {
             long accepted=delivery.epoch();
             if(!BuildConfig.NATIVE_TOKEN_TRANSPORT_ENABLED) return new Admission(accepted,CompletableFuture.completedFuture(AuthCoordinator.Result.error("AUTH_NOT_CONFIGURED")));
             if(!mayUseTokens(context)) return new Admission(accepted,CompletableFuture.completedFuture(AuthCoordinator.Result.error("AUTH_UNAVAILABLE")));
-            CompletableFuture<AuthCoordinator.Result> operation=NativeAuthRuntime.get(context).auth.request(rejectedToken,latestStartNanos);
+            CompletableFuture<AuthCoordinator.Result> operation=youtube ? YouTubeAccess.silent(context) : NativeAuthRuntime.get(context).auth.request(rejectedToken,latestStartNanos);
             nativeFlights.add(operation);
             operation.whenComplete((value,error)->{ synchronized(delivery) { nativeFlights.remove(operation); } });
             return new Admission(accepted,operation);

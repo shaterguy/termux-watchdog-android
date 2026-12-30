@@ -101,7 +101,7 @@ public final class NativeAuthReceiver extends BroadcastReceiver {
                                 operation=CompletableFuture.completedFuture(AuthCoordinator.Result.error("AUTH_TIMEOUT"));
                             } else {
                                 long queueBudget=Math.max(0,expires-SystemClock.elapsedRealtime()-BridgeHandshake.PROVIDER_BUDGET_MS);
-                                NativeAuthBridge.Admission admission=NativeAuthBridge.request(app,request.rejectedToken,System.nanoTime()+queueBudget*1_000_000L);
+                                NativeAuthBridge.Admission admission=NativeAuthBridge.request(app,request.rejectedToken,System.nanoTime()+queueBudget*1_000_000L,request.operation.equals("youtube_access"));
                                 admittedEpoch=admission.epoch; operation=admission.operation;
                             }
                             operation.whenComplete((result,failure)->{
