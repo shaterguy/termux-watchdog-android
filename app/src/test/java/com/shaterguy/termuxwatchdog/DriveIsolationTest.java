@@ -6,8 +6,8 @@ public class DriveIsolationTest {
     @Test public void providersRequireSeparateAccounts() throws Exception {
         Path root=Paths.get("src/main/java/com/shaterguy/termuxwatchdog");
         if(!Files.exists(root)) root=Paths.get("app").resolve(root);
-        String d=Files.readString(root.resolve("GoogleAuthorization.java"));
-        String y=Files.readString(root.resolve("YouTubeAccess.java"));
+        String d=new String(Files.readAllBytes(root.resolve("GoogleAuthorization.java")),java.nio.charset.StandardCharsets.UTF_8);
+        String y=new String(Files.readAllBytes(root.resolve("YouTubeAccess.java")),java.nio.charset.StandardCharsets.UTF_8);
         assertTrue(d.contains("drive_identity") && !d.contains("youtube_link"));
         assertTrue(y.contains("youtube_link") && !y.contains("drive_identity"));
         assertTrue(d.contains(".setAccount(") && y.contains(".setAccount("));
