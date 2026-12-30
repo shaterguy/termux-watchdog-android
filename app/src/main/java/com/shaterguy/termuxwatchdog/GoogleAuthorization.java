@@ -62,7 +62,7 @@ final class GoogleAuthorization implements AuthCoordinator.Provider {
         if (result.hasResolution()) return AuthCoordinator.Result.resolution(result.getPendingIntent());
         if (result.getGrantedScopes() == null || !result.getGrantedScopes().contains(DRIVE_SCOPE)
                 || result.getGrantedScopes().contains(YouTubeAccess.UPLOAD)
-                || result.getGrantedScopes().contains(YouTubeAccess.MANAGE)) {
+                || result.getGrantedScopes().contains(YouTubeAccess.MANAGE) || result.getGrantedScopes().contains(YouTubeAccess.READ) || result.getGrantedScopes().contains(YouTubeAccess.ANALYTICS)) {
             return AuthCoordinator.Result.error("AUTH_REAUTH_REQUIRED");
         }
         return AuthCoordinator.Result.token(result.getAccessToken());

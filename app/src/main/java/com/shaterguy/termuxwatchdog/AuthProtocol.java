@@ -71,7 +71,7 @@ final class AuthProtocol {
             expected.add("rejectedAccessToken");
             rejected = unquote(values.get("rejectedAccessToken"));
             if (!validToken(rejected)) throw invalid();
-        } else if (!operation.equals("status") && !operation.equals("access") && !operation.equals("youtube_access")) throw invalid();
+        } else if (!operation.equals("status") && !operation.equals("access") && !operation.equals("youtube_access") && !operation.equals("youtube_analytics")) throw invalid();
         if (!expected.equals(values.keySet())) throw invalid();
         return new Request(operation, rejected);
     }

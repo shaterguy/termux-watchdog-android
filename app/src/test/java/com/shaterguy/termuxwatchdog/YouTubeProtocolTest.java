@@ -4,6 +4,7 @@ import static org.junit.Assert.*;
 public class YouTubeProtocolTest {
     @Test public void separateRoute() {
         assertEquals("youtube_access", AuthProtocol.parse("{\"version\":1,\"op\":\"youtube_access\"}").operation);
+        assertEquals("youtube_analytics", AuthProtocol.parse("{\"version\":1,\"op\":\"youtube_analytics\"}").operation);
         assertEquals("access", AuthProtocol.parse("{\"version\":1,\"op\":\"access\"}").operation);
     }
     @Test(expected=IllegalArgumentException.class) public void noRejectedToken() {
