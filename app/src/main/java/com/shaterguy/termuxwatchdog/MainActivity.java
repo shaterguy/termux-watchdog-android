@@ -72,6 +72,17 @@ public final class MainActivity extends Activity {
     private Button googleAuthButton;
     private Button stopAuthBridgeButton;
     private boolean foreground;
+    private static final int DRIVE_PICK=41231;
+    private boolean drivePending;
+    private void pickDrive() {
+        try {
+            startActivityForResult(android.accounts.AccountManager.newChooseAccountIntent(null,null,
+                new String[]{"com.google"},null,null,null,null),DRIVE_PICK);
+        } catch(RuntimeException e) {
+            authUiMessage="Drive 계정 선택 화면을 열 수 없습니다.";
+            refreshStatus();
+        }
+    }
     private boolean authBusy;
     private boolean consentPending;
     private String authUiMessage = "";
@@ -103,6 +114,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         foreground = true;
+        if(drivePending) { drivePending=false; authorizeFromUi(); }
         if (notificationPanel != null) notificationPanel.foregroundEntered();
         NativeAuthBridge.requestStart(this, "visible");
         if (stateStore != null && stateStore.monitoringEnabled()) {
@@ -177,12 +189,12 @@ public final class MainActivity extends Activity {
 
         LinearLayout auth = ui.card(connection, "Google 인증과 Termux 연결", "기존 Google Drive 권한과 인증 전달을 관리합니다");
         authModeValue = ui.value(auth, "연결 상태");
-        googleAuthButton = ui.button(auth, "Google 인증 확인", true, () ->
+        googleAuthButton = ui.button(auth, "Drive 메인 계정 선택", true, () ->
                 new AlertDialog.Builder(this)
                 .setTitle("Google Drive 권한")
-                .setMessage("기존 Termux 서비스가 사용하는 Drive 파일을 읽고 수정하기 위해 전체 Drive 범위를 요청합니다. 승인하고 연결 검증이 완료되면 이 기기의 UID와 서명이 확인된 Termux 실행환경에 요청 시 access token을 전달합니다. Google 승인 화면에서 계정과 권한을 확인하세요.")
+                .setMessage("YouTube 계정과 별도로 Drive에 사용할 메인 계정을 선택하세요. 기존 Termux 서비스가 사용하는 Drive 파일을 읽고 수정하기 위해 전체 Drive 범위를 요청합니다. 승인하고 연결 검증이 완료되면 이 기기의 UID와 서명이 확인된 Termux 실행환경에 요청 시 access token을 전달합니다. Google 승인 화면에서 계정과 권한을 확인하세요.")
                 .setNegativeButton("취소", null)
-                .setPositiveButton("Google에서 확인", (dialog, which) -> authorizeFromUi()).show());
+                .setPositiveButton("Google에서 확인", (dialog, which) -> pickDrive()).show());
         stopAuthBridgeButton = ui.button(auth, "Termux 인증 전달 중지", false, () -> {
             if (!nativeAuth.setEnabled(false)) authUiMessage = "인증 전달 설정을 저장하지 못했습니다.";
             else authUiMessage = "이 기기의 인증 전달을 중지했습니다. Google 권한은 계정 설정에서 관리할 수 있습니다.";
@@ -405,6 +417,18 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if(requestCode==DRIVE_PICK) {
+            if(resultCode!=RESULT_OK || data==null) return;
+            String name=data.getStringExtra(android.accounts.AccountManager.KEY_ACCOUNT_NAME);
+            synchronized(NativeAuthBridge.deliveryLock()) {
+                NativeAuthBridge.deliveryLock().revoke();
+                nativeAuth.auth.invalidate();
+                drivePending=nativeAuth.google.bindDrive(name);
+            }
+            if(!drivePending) { authUiMessage="Drive 계정을 저장할 수 없습니다."; refreshStatus(); }
+            else if(foreground) { drivePending=false; authorizeFromUi(); }
+            return;
+        }
         if(youtube!=null && youtube.result(requestCode,resultCode,data)) return;
         if(requestCode==NewFilePanel.PICK){if(resultCode==RESULT_OK && newFilePanel!=null)newFilePanel.picked(data);return;}
         if(requestCode==NotificationSyncPanel.PICK){if(resultCode==RESULT_OK && notificationPanel!=null) notificationPanel.picked(data);return;}

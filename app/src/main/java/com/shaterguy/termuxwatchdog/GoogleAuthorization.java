@@ -17,16 +17,29 @@ import java.util.concurrent.CompletableFuture;
 final class GoogleAuthorization implements AuthCoordinator.Provider {
     static final String DRIVE_SCOPE = "https://www.googleapis.com/auth/drive";
     private final AuthorizationClient client;
-    private final AuthorizationRequest request;
+    private final android.content.SharedPreferences drive;
+    private volatile boolean failedSave;
+    String account() { return failedSave ? "" : drive.getString("account",""); }
+    boolean bindDrive(String name) {
+        if(name==null || name.trim().isEmpty()) return false;
+        failedSave=!drive.edit().putString("account",name).commit();
+        return !failedSave;
+    }
     GoogleAuthorization(Context context) {
         client = Identity.getAuthorizationClient(context.getApplicationContext());
-        request = AuthorizationRequest.builder().setOptOutIncludingGrantedScopes(true).setRequestedScopes(
+        drive=context.getApplicationContext().getSharedPreferences("drive_identity",Context.MODE_PRIVATE);
+    }
+    private AuthorizationRequest request(String name) {
+        return AuthorizationRequest.builder().setAccount(new android.accounts.Account(name,"com.google")).setOptOutIncludingGrantedScopes(true).setRequestedScopes(
                 Collections.singletonList(new Scope(DRIVE_SCOPE))).build();
     }
     @Override public CompletableFuture<AuthCoordinator.Result> authorize() {
         CompletableFuture<AuthCoordinator.Result> future = new CompletableFuture<>();
-        client.authorize(request).addOnCompleteListener(task -> {
-            if (task.isSuccessful()) future.complete(convert(task.getResult()));
+        String selected=account();
+        if(selected.isEmpty()) return CompletableFuture.completedFuture(AuthCoordinator.Result.error("AUTH_REAUTH_REQUIRED"));
+        client.authorize(request(selected)).addOnCompleteListener(task -> {
+            if (!selected.equals(account())) future.complete(AuthCoordinator.Result.error("AUTH_REAUTH_REQUIRED"));
+            else if (task.isSuccessful()) future.complete(convert(task.getResult()));
             else future.complete(AuthCoordinator.Result.error(code(task.getException())));
         });
         return future;
