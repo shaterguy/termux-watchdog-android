@@ -67,7 +67,7 @@ final class YouTubeAccess {
                 con.setReadTimeout(5000);
                 con.setRequestProperty("Authorization","Bearer "+token);
                 int status=con.getResponseCode();
-                if(status!=200) return new Check(null,"채널 조회 실패 (HTTP "+status+") · YouTube Data API 설정과 권한을 확인하세요.");
+                if(status!=200) return new Check(null,YouTubeFailure.describe(status,con.getErrorStream()));
                 try(InputStream in=con.getInputStream()) {
                     ByteArrayOutputStream bytes=new ByteArrayOutputStream();
                     byte[] buf=new byte[2048];
