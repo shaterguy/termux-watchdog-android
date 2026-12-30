@@ -37,7 +37,9 @@ final class GoogleAuthorization implements AuthCoordinator.Provider {
         return attempt(account(), true);
     }
     private CompletableFuture<AuthCoordinator.Result> attempt(String selected, boolean first) {
-        if (selected.isEmpty() || !selected.equals(account()))
+        if(selected.isEmpty())
+            return CompletableFuture.completedFuture(AuthCoordinator.Result.reauth("Drive 메인 계정을 선택해 주세요."));
+        if (!selected.equals(account()))
             return CompletableFuture.completedFuture(AuthCoordinator.Result.reauth("Drive 메인 계정을 선택해 주세요."));
         CompletableFuture<AuthCoordinator.Result> future = new CompletableFuture<>();
         client.authorize(request(selected)).addOnCompleteListener(task -> {
